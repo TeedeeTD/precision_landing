@@ -1,0 +1,33 @@
+Để biên dịch và chạy ngay trên Jetson Orin Nano (đồng thời vẫn giữ tương thích 100% khi build trên máy tính x86 chạy mô phỏng Gazebo), bạn chỉ cần bổ sung cấu hình liên kết sau:
+
+1. Cài gói header có sẵn của JetPack & cập nhật CMakeLists.txt
+Trên Jetson Orin Nano, đảm bảo đã có sẵn header của Jetson Multimedia API (nvbufsurface.h), GStreamer AppSink và VPI:
+
+Bash
+sudo apt update && sudo apt install -y \
+  nvidia-l4t-jetson-multimedia-api \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+Sau đó thêm đoạn tự động nhận diện phần cứng Jetson này vào CMakeLists.txt của package precision_landing (thay <TEN_TARGET_CUA_BAN> bằng tên target thư viện/node trong CMakeLists.txt hiện tại của bạn):
+
+CMake
+find_package(PkgConfig QUIET)
+find_package(vpi QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(GST QUIET gstreamer-1.0 gstreamer-app-1.0)
+endif()
+
+find_library(NVBUFSURFACE_LIB nvbufsurface
+  PATHS /usr/lib/aarch64-linux-gnu/tegra NO_DEFAULT_PATH)
+find_path(NVBUFSURFACE_INC nvbufsurface.h
+  PATHS /usr/src/jetson_multimedia_api/include /usr/include/jetson-multimedia-api)
+
+if(vpi_FOUND AND GST_FOUND AND NVBUFSURFACE_LIB AND NVBUFSURFACE_INC)
+  message(STATUS "Enabling Jetson NVDEC + NvBufSurface + VPI CUDA Zero-Copy for SIYI A8")
+  target_compile_definitions(<TEN_TARGET_CUA_BAN> PRIVATE HAVE_JETSON_NVMM_VPI)
+  target_include_directories(<TEN_TARGET_CUA_BAN> PRIVATE ${GST_INCLUDE_DIRS} ${NVBUFSURFACE_INC})
+  target_link_libraries(<TEN_TARGET_CUA_BAN> vpi::vpi ${GST_LIBRARIES} ${NVBUFSURFACE_LIB})
+endif()
+2. Chế độ chạy thực tế với SIYI A8 so với chạy mô phỏng SITL
+Trên drone thực tế (Jetson Orin Nano + SIYI A8): Trong app SIYI FPV, đặt stream về H.264, 1280x720 @ 30fps và khóa zoom ở 1.0x. Khi khởi chạy node, mặc định use_siyi_rtsp_nvmm đã là true — bạn tắt bỏ hoàn toàn node đọc camera cũ vì tracker đã tự kéo trực tiếp rtsp://192.168.144.25:8554/main.264 vào nhân giải mã phần cứng NVDEC, lưu cache dmabuf_fd sang VPI CUDA chạy lọc MORPH_OPEN rồi xuất thẳng con trỏ Unified Memory cho FractalDetector (và tự tắt hoàn toàn việc vẽ HUD khi không mở màn hình xem image_output_topic). Nếu dây LAN đi gần dây nguồn ESC bị nhiễu gói UDP gây vỡ hình, chỉ cần truyền tham số -p siyi_rtsp_protocol:=tcp -p siyi_rtsp_latency_ms:=30.
+
+Trên máy tính mô phỏng Gazebo / phát lại rosbag: Đặt tham số -p use_siyi_rtsp_nvmm:=false, node sẽ tự động chuyển về nghe topic image_input_topic qua cơ chế UniquePtr như bình thường.

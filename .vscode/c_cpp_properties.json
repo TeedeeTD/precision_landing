@@ -7,8 +7,7 @@
       },
       "includePath": [
         "/opt/ros/humble/include/**",
-        "/home/teedee/precision_landing_ws/src/precision_landing/include/**",
-        "include/**",
+        "${workspaceFolder}/include/**",
         "/usr/include/**"
       ],
       "name": "ros2",
