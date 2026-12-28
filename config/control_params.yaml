@@ -18,8 +18,8 @@
     final_alt: 0.2
     sp_vel_max: 1.1
     sp_accel_max: 1.5
-    servo_gain_low: 0.10      # Gain bám tâm ngang khi bay thấp (h <= 5m)
-    servo_gain_high: 0.20     # Gain bám tâm ngang khi bay cao (h >= 8m, nội suy tuyến tính 5-8m)
+    servo_gain_low: 0.22      # Gain bám tâm ngang khi bay thấp (h <= 5m)
+    servo_gain_high: 0.35     # Gain bám tâm ngang khi bay cao (h >= 8m, nội suy tuyến tính 5-8m)
     final_descent_rate: 0.20  # Tốc độ hạ mù (m/s) trong pha FINAL_APPROACH
 
     # Phễu hạ cánh theo độ cao h so với pad: r(h) = clamp(bias + gain * h, min, max)
@@ -35,4 +35,4 @@
     desc_r_gain: 0.12   # Độ mở phễu theo độ cao (m sai số / 1m cao)
     desc_r_bias: 0.10   # Biên cộng cố định tại h = 0 (m)
     # Ngưỡng sai số bán kính chạm đất để đánh giá PASS/FAIL (m, dùng trong test_control_cep.py)
-    hacc_rad: 0.20
+    hacc_rad: 0.15

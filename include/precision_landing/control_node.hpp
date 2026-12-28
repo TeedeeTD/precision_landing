@@ -90,7 +90,7 @@ private:
   int ctrl_hz_{30}, land_mode_{2};
   bool align_yaw_{true};
   double yaw_slew_{0.6}, search_alt_{10.0}, final_alt_{0.2}, vel_max_{1.1}, accel_max_{1.5};
-  double servo_gain_low_{0.10}, servo_gain_high_{0.20}, final_descent_rate_{0.20};
+  double servo_gain_low_{0.22}, servo_gain_high_{0.35}, final_descent_rate_{0.20};
   double align_r_min_{0.12}, align_r_max_{1.2}, align_r_gain_{0.09}, align_r_bias_{0.08};
   double desc_r_min_{0.15}, desc_r_max_{1.5}, desc_r_gain_{0.12}, desc_r_bias_{0.10};
   double hacc_rad_{0.20};

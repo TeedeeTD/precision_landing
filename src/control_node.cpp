@@ -19,7 +19,7 @@ constexpr double kTargetTimeout = 5.0, kLossGrace = 1.5, kPoseClockMaxGap = 0.5;
 constexpr double kAlignTimeout = 10.0, kSearchTimeout = 10.0, kFinalTimeout = 8.0;
 constexpr double kAbortAlt = 0.3, kLowAltMaxErr = 0.10, kFinalStep = 0.05;
 constexpr double kMaxAlignStep = 0.45, kMaxDescentStep = 0.35, kPadEma = 0.2, kPadStep = 0.02;
-constexpr double kYawEma = 0.15, kYawFreezeAlt = 1.0, kStallThresh = 0.20, kWatchdogMax = 0.20;
+constexpr double kYawEma = 0.15, kYawFreezeAlt = 1.0, kStallThresh = 0.20, kWatchdogMax = 0.20, kZLeadSec = 0.75;
 constexpr int kTrackConfirm = 10, kAlignConfirm = 10, kMaxSearch = 3;
 }  // namespace
 
@@ -45,8 +45,8 @@ ControlNode::ControlNode(const rclcpp::NodeOptions & options)
   final_alt_ = this->declare_parameter<double>("final_alt", 0.2);
   vel_max_ = this->declare_parameter<double>("sp_vel_max", 1.1);
   accel_max_ = this->declare_parameter<double>("sp_accel_max", 1.5);
-  servo_gain_low_ = this->declare_parameter<double>("servo_gain_low", 0.10);
-  servo_gain_high_ = this->declare_parameter<double>("servo_gain_high", 0.20);
+  servo_gain_low_ = this->declare_parameter<double>("servo_gain_low", 0.22);
+  servo_gain_high_ = this->declare_parameter<double>("servo_gain_high", 0.35);
   final_descent_rate_ = this->declare_parameter<double>("final_descent_rate", 0.20);
   align_r_min_ = this->declare_parameter<double>("align_r_min", 0.12);
   align_r_max_ = this->declare_parameter<double>("align_r_max", 1.2);
@@ -396,7 +396,9 @@ void ControlNode::controlLoop()
       }
       if (ok) {
         drift_cnt_ = 0;
-        descent_z_sp_ = std::max(virtual_pad_z_ + final_alt_, descent_z_sp_ - descentRate() / ctrl_hz_);
+        const double v_des = descentRate();
+        const double z_floor = std::max(virtual_pad_z_ + final_alt_, pos_.z() - v_des * kZLeadSec);
+        descent_z_sp_ = std::max(z_floor, descent_z_sp_ - v_des / ctrl_hz_);
       } else {
         descent_z_sp_ = pos_.z();
         if (++drift_cnt_ >= kAlignConfirm) {
