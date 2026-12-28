@@ -1,0 +1,4 @@
+trial,err_x_m,err_y_m,err_r_m,timed_out,pass_hacc,fallback_cnt
+1,0.0124,0.0015,0.0125,0,PASS,0
+2,0.0237,0.0124,0.0268,0,PASS,0
+3,0.0225,-0.0018,0.0225,0,PASS,0
