@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""SITL step-descent ArUco Fractal marker detection test (11.0m -> 0.5m, 3s hold)."""
+
+import argparse, csv, math, os, sys, threading, time
+from datetime import datetime
+import cv2, numpy as np, rclpy
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from dib_msgs.msg import LandingTarget6D
+from geometry_msgs.msg import PoseStamped
+from mavros_msgs.msg import State
+from mavros_msgs.srv import CommandBool, CommandLong, SetMode
+from sensor_msgs.msg import Image
+
+SETTLE_SEC, SETTLE_TOL, MOVE_TIMEOUT = 0.5, 0.15, 15.0
+
+
+def image_msg_to_bgr(msg):
+    """Convert rgb8/bgr8/mono8 sensor_msgs/Image to BGR ndarray (handles padded step)."""
+    raw = np.frombuffer(msg.data, dtype=np.uint8)
+    if msg.encoding == "mono8":
+        return cv2.cvtColor(raw.reshape((msg.height, msg.step))[:, :msg.width].copy(), cv2.COLOR_GRAY2BGR)
+    if msg.encoding in ("bgr8", "rgb8"):
+        img = raw.reshape((msg.height, msg.step))[:, :msg.width * 3].reshape((msg.height, msg.width, 3))
+        return cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if msg.encoding == "rgb8" else img.copy()
+    raise ValueError(f"Unsupported image encoding: {msg.encoding}")
+
+
+def generate_altitudes(start_alt, end_alt, step):
+    alts, cur = [], start_alt
+    while cur >= end_alt - 1e-6:
+        alts.append(round(cur, 3))
+        cur -= step
+    return alts
+
+
+def call_srv(cli, req, timeout=4.0):
+    if not cli.wait_for_service(timeout_sec=timeout):
+        return None
+    fut = cli.call_async(req)
+    deadline = time.monotonic() + timeout
+    while not fut.done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return fut.result() if fut.done() else None
+
+
+def save_plot(rows, out_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    alts = [r["target_alt_m"] for r in rows]
+    rates = [r["rate_pct"] for r in rows]
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    ax.plot(alts, rates, "o-", lw=2, color="#1565c0", label="Detection rate (%)")
+    ax.axhline(90.0, color="#2e7d32", ls="--", lw=1, label="90%")
+    ax.axhline(50.0, color="#c62828", ls="--", lw=1, label="50%")
+    ax.set(xlabel="Altitude above pad (m)", ylabel="Detection Rate (%)",
+           title="ArUco Fractal Detection Rate vs Altitude", ylim=(-5, 105))
+    ax.invert_xaxis()
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+class DetectTestNode(Node):
+    def __init__(self):
+        super().__init__("sitl_detect_benchmark")
+        self._lock = threading.Lock()
+        self.connected, self.armed, self.mode = False, False, ""
+        self.pos, self.home_xy = None, None
+        self.sp, self.publish_sp = (0.0, 0.0, 2.0), False
+        self.measuring, self.total, self.detected, self.snap = False, 0, 0, None
+        self.gimbal_configured = False
+
+        state_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                               durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                               history=HistoryPolicy.KEEP_LAST, depth=1)
+        pose_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                              durability=DurabilityPolicy.VOLATILE,
+                              history=HistoryPolicy.KEEP_LAST, depth=1)
+
+        self.create_subscription(State, "/mavros/state", self._on_state, state_qos)
+        self.create_subscription(PoseStamped, "/mavros/local_position/pose", self._on_pose, pose_qos)
+        self.create_subscription(Image, "/gimbal_camera", self._on_image, 10)
+        self.create_subscription(LandingTarget6D, "/landing/target_camera", self._on_target, 10)
+        self.sp_pub = self.create_publisher(PoseStamped, "/mavros/setpoint_position/local", 10)
+        self.set_mode_cli = self.create_client(SetMode, "/mavros/set_mode")
+        self.arm_cli = self.create_client(CommandBool, "/mavros/cmd/arming")
+        self.cmd_cli = self.create_client(CommandLong, "/mavros/cmd/command")
+        self.create_timer(0.05, self._sp_tick)
+
+    def _on_state(self, msg):
+        with self._lock:
+            self.connected, self.armed, self.mode = msg.connected, msg.armed, msg.mode
+
+    def _on_pose(self, msg):
+        p = msg.pose.position
+        with self._lock:
+            self.pos = (float(p.x), float(p.y), float(p.z))
+            if self.home_xy is None:
+                self.home_xy = (float(p.x), float(p.y))
+
+    def _on_image(self, msg):
+        with self._lock:
+            if self.measuring and self.snap is None:
+                self.snap = msg
+
+    def _on_target(self, msg):
+        with self._lock:
+            if not self.measuring:
+                return
+            self.total += 1
+            if msg.tag_id >= 0:
+                self.detected += 1
+
+    def _sp_tick(self):
+        with self._lock:
+            if not self.publish_sp:
+                return
+            x, y, z = self.sp
+        m = PoseStamped()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = "map"
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = x, y, z
+        m.pose.orientation.w = 1.0
+        self.sp_pub.publish(m)
+
+    def send_gimbal(self):
+        if not self.cmd_cli.service_is_ready():
+            return
+        if not self.gimbal_configured:
+            res = call_srv(self.cmd_cli, CommandLong.Request(command=1001, param1=1.0, param2=191.0), timeout=3.0)
+            if res is not None and res.success:
+                self.gimbal_configured = True
+                time.sleep(0.2)
+            else:
+                return
+        self.cmd_cli.call_async(CommandLong.Request(
+            command=1000, param1=-90.0, param2=0.0, param3=float("nan"), param4=float("nan"), param5=0.0))
+        self.cmd_cli.call_async(CommandLong.Request(command=205, param1=-90.0, param7=2.0))
+
+    def go_to(self, tx, ty, tz, tol=SETTLE_TOL, timeout=MOVE_TIMEOUT):
+        with self._lock:
+            self.sp, self.publish_sp = (tx, ty, tz), True
+        deadline, last_gimbal = time.monotonic() + timeout, time.monotonic()
+        while time.monotonic() < deadline:
+            with self._lock:
+                cur = self.pos
+            if cur and math.sqrt((cur[0] - tx) ** 2 + (cur[1] - ty) ** 2 + (cur[2] - tz) ** 2) <= tol:
+                return cur
+            if time.monotonic() - last_gimbal >= 2.0:
+                self.send_gimbal()
+                last_gimbal = time.monotonic()
+            time.sleep(0.1)
+        with self._lock:
+            return self.pos or (tx, ty, tz)
+
+    def start_offboard_arm(self, timeout=25.0):
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self.connected and self.pos is not None:
+                    break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("Timeout waiting for MAVROS / local_position/pose")
+        self.cmd_cli.wait_for_service(timeout_sec=5.0)
+        self.send_gimbal()
+        with self._lock:
+            cur = self.pos
+            home_xy = self.home_xy
+            self.sp, self.publish_sp = (cur[0], cur[1], cur[2] + 0.5), True
+        time.sleep(2.0)  # stream initial setpoints before OFFBOARD
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                mode, armed = self.mode, self.armed
+            if mode != "OFFBOARD":
+                call_srv(self.set_mode_cli, SetMode.Request(custom_mode="OFFBOARD"))
+            elif not armed:
+                call_srv(self.arm_cli, CommandBool.Request(value=True))
+            else:
+                self.send_gimbal()
+                return home_xy
+            time.sleep(0.5)
+        raise RuntimeError("Failed to enter OFFBOARD and ARM")
+
+
+def main():
+    default_out = os.path.join(
+        "/home/teedee/precision_landing_ws/script_test/SITL/results",
+        f"detect_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+    )
+    p = argparse.ArgumentParser(description="SITL ArUco Fractal detection test (11.0m -> 0.5m, 3s hold).")
+    p.add_argument("--pad-x", type=float, default=4.0)
+    p.add_argument("--pad-y", type=float, default=-3.5)
+    p.add_argument("--pad-z", type=float, default=0.172)
+    p.add_argument("--start-alt", type=float, default=11.0)
+    p.add_argument("--end-alt", type=float, default=0.5)
+    p.add_argument("--step", type=float, default=0.5)
+    p.add_argument("--hold-sec", type=float, default=3.0)
+    p.add_argument("--out-dir", type=str, default=default_out)
+    args = p.parse_args()
+
+    img_dir = os.path.join(args.out_dir, "images")
+    os.makedirs(img_dir, exist_ok=True)
+    rclpy.init()
+    node = DetectTestNode()
+    ex = SingleThreadedExecutor()
+    ex.add_node(node)
+    spin_thread = threading.Thread(target=ex.spin, daemon=True)
+    spin_thread.start()
+    rows = []
+
+    try:
+        hx, hy = node.start_offboard_arm()
+        tz = args.pad_z + args.start_alt + 1.0
+        node.go_to(hx, hy, tz, tol=0.3, timeout=25.0)
+        node.go_to(args.pad_x, args.pad_y, tz, tol=0.25, timeout=25.0)
+
+        print(f"\n{'Alt(m)':>7} | {'Actual(m)':>9} | {'XYErr(m)':>8} | {'Det/Tot':>10} | {'Rate(%)':>7} | Snapshot")
+        print("-" * 68)
+        for alt in generate_altitudes(args.start_alt, args.end_alt, args.step):
+            node.go_to(args.pad_x, args.pad_y, args.pad_z + alt)
+            time.sleep(SETTLE_SEC)
+            node.send_gimbal()
+            with node._lock:
+                node.total = node.detected = 0
+                node.snap = None
+                node.measuring = True
+            time.sleep(args.hold_sec)
+            with node._lock:
+                node.measuring = False
+                det, tot, snap, cur = node.detected, node.total, node.snap, node.pos
+
+            actual = (cur[2] - args.pad_z) if cur else alt
+            xy_err = math.hypot(cur[0] - args.pad_x, cur[1] - args.pad_y) if cur else float("nan")
+            rate = (100.0 * det / tot) if tot else 0.0
+            snap_name = f"alt_{alt:04.1f}m.png"
+            if snap is not None:
+                cv2.imwrite(os.path.join(img_dir, snap_name), image_msg_to_bgr(snap))
+            else:
+                snap_name = "MISSING"
+            print(f"{alt:7.1f} | {actual:9.2f} | {xy_err:8.3f} | {det:4d}/{tot:<5d} | {rate:7.1f} | {snap_name}", flush=True)
+            rows.append({
+                "target_alt_m": alt, "actual_alt_m": round(actual, 4),
+                "xy_err_m": round(xy_err, 4), "detected": det, "total": tot,
+                "rate_pct": round(rate, 2), "snapshot": snap_name,
+            })
+
+        if rows:
+            with open(os.path.join(args.out_dir, "detect_report.csv"), "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            save_plot(rows, os.path.join(args.out_dir, "detect_rate_plot.png"))
+        td, ta = sum(r["detected"] for r in rows), sum(r["total"] for r in rows)
+        print(f"\nOVERALL: {td}/{ta} ({(100.0 * td / ta) if ta else 0.0:.1f}%) -> {args.out_dir}")
+        call_srv(node.set_mode_cli, SetMode.Request(custom_mode="AUTO.LAND"))
+        return 0
+    except KeyboardInterrupt:
+        call_srv(node.set_mode_cli, SetMode.Request(custom_mode="AUTO.LAND"))
+        return 130
+    finally:
+        ex.shutdown()
+        spin_thread.join(timeout=2.0)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
