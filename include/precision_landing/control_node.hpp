@@ -8,9 +8,10 @@
 #include <mavros_msgs/msg/waypoint_list.hpp>
 #include <mavros_msgs/srv/command_bool.hpp>
 #include <mavros_msgs/srv/command_long.hpp>
-#include <mavros_msgs/srv/param_set.hpp>
 #include <mavros_msgs/srv/set_mode.hpp>
 #include <mavros_msgs/srv/waypoint_pull.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
+#include <rcl_interfaces/srv/set_parameters.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Quaternion.h>
@@ -68,6 +69,7 @@ private:
   void requestDisarm(const char * reason);
   void sendDisarm();
   void pullWaypoints();
+  void syncPx4DescentParams();
   void transition(State next);
   tf2::Vector3 servoSetpoint(double z_sp, double max_step) const;
   void updateSlew(const tf2::Vector3 & target, double dt);
@@ -91,6 +93,11 @@ private:
   double align_r_min_{0.12}, align_r_max_{1.2}, align_r_gain_{0.09}, align_r_bias_{0.08};
   double desc_r_min_{0.15}, desc_r_max_{1.5}, desc_r_gain_{0.12}, desc_r_bias_{0.10};
   double hacc_rad_{0.20};
+
+  // Synced live from PX4 via /mavros/param/get (defaults used until synced)
+  double mpc_land_alt1_{12.0}, mpc_land_alt2_{7.0}, mpc_land_alt3_{3.0};
+  double mpc_land_crwl_{0.3}, mpc_land_speed_{0.7}, mpc_z_vel_max_dn_{1.5};
+  uint8_t px4_sync_mask_{0};
 
   // Runtime state
   State state_{State::IDLE};
@@ -126,7 +133,8 @@ private:
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr cli_mode_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr cli_arm_;
   rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedPtr cli_cmd_;
-  rclcpp::Client<mavros_msgs::srv::ParamSet>::SharedPtr cli_pset_;
+  rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr cli_pget_;
+  rclcpp::Client<rcl_interfaces::srv::SetParameters>::SharedPtr cli_pset_;
   rclcpp::Client<mavros_msgs::srv::WaypointPull>::SharedPtr cli_wp_;
   rclcpp::TimerBase::SharedPtr loop_timer_, gimbal_timer_;
 };

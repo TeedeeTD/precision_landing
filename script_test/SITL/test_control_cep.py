@@ -7,9 +7,11 @@ import numpy as np, rclpy, yaml
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from mavros_msgs.msg import HomePosition, State, Waypoint, WaypointList
-from mavros_msgs.srv import CommandBool, SetMode, WaypointClear, WaypointPush, WaypointSetCurrent
+from mavros_msgs.srv import CommandBool, ParamPull, SetMode, WaypointClear, WaypointPush, WaypointSetCurrent
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import String
 
 WORLD_LAT, WORLD_LON = 47.397971057728974, 8.546163739800146
@@ -35,6 +37,33 @@ def load_funnel_params(yaml_path):
 
 def funnel_radius(h, bias, gain, r_min, r_max):
     return min(r_max, max(r_min, bias + gain * max(0.0, h)))
+
+
+DEFAULT_DESCENT_PARAMS = {
+    "MPC_LAND_ALT1": 12.0,
+    "MPC_LAND_ALT2": 7.0,
+    "MPC_LAND_ALT3": 3.0,
+    "MPC_LAND_CRWL": 0.3,
+    "MPC_LAND_SPEED": 0.7,
+    "MPC_Z_VEL_MAX_DN": 1.5,
+}
+
+
+def target_descent_rate(h, dp=None):
+    """Mirror ControlNode::descentRate() using synced PX4 MPC_LAND_* params."""
+    dp = dp or DEFAULT_DESCENT_PARAMS
+    alt1, alt2, alt3 = dp["MPC_LAND_ALT1"], dp["MPC_LAND_ALT2"], dp["MPC_LAND_ALT3"]
+    crwl, spd, max_dn = dp["MPC_LAND_CRWL"], dp["MPC_LAND_SPEED"], dp["MPC_Z_VEL_MAX_DN"]
+    z = max(0.0, h)
+    if z >= alt1:
+        return max_dn
+    if z >= alt2:
+        t = (z - alt2) / max(0.1, alt1 - alt2)
+        return spd + (max_dn - spd) * t
+    if z >= alt3:
+        t = (z - alt3) / max(0.1, alt2 - alt3)
+        return crwl + (spd - crwl) * t
+    return crwl
 
 
 def offset_latlon(lat, lon, east_m, north_m):
@@ -109,12 +138,43 @@ def save_funnel_plot(descent_pts, bin_rows, fp, out_path):
     plt.close(fig)
 
 
+def save_speed_plot(descent_pts, dp, out_path):
+    """Save clean descent speed vs altitude plot (left->right = high->low)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    h_max = max([11.5] + [pt[1] for pt in descent_pts])
+    hs = np.linspace(0.0, h_max, 200)
+    v_ref = np.array([target_descent_rate(h, dp) for h in hs])
+    v_lim = v_ref + 0.35
+    trials = sorted({pt[0] for pt in descent_pts})
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    ax.fill_between(hs, 0.0, v_lim, color="#e8f5e9", alpha=0.8, label="Vùng an toàn (<= giới hạn)")
+    ax.plot(hs, v_ref, color="#455a64", ls="--", lw=1.6, label="Tốc độ mục tiêu")
+    ax.plot(hs, v_lim, "r-", lw=1.8, label="Giới hạn tối đa")
+    for ti, tr in enumerate(trials):
+        pts = [pt for pt in descent_pts if pt[0] == tr]
+        ax.plot([pt[1] for pt in pts], [pt[5] for pt in pts], lw=2.0,
+                color=colors[ti % len(colors)], label=f"T{tr}")
+    y_max = max([float(v_lim.max())] + [pt[5] for pt in descent_pts])
+    ax.set(xlabel="Độ cao so với pad h (m)", ylabel="Tốc độ hạ cánh (m/s)",
+           title="Tốc độ hạ cánh theo độ cao", xlim=(h_max, 0.0), ylim=(0.0, y_max * 1.15))
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
 class ControlCepNode(Node):
     def __init__(self):
         super().__init__("sitl_control_cep_test")
         self._lock = threading.Lock()
         self.connected, self.armed, self.mode = False, False, ""
-        self.pos, self.lander_state, self.current_seq, self.has_home = None, "UNKNOWN", 0, False
+        self.pos, self.vz, self.lander_state, self.current_seq, self.has_home = None, None, "UNKNOWN", 0, False
 
         state_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                                durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -126,6 +186,7 @@ class ControlCepNode(Node):
         self.create_subscription(State, "/mavros/state", self._on_state, state_qos)
         self.create_subscription(WaypointList, "/mavros/mission/waypoints", self._on_wp, state_qos)
         self.create_subscription(PoseStamped, "/mavros/local_position/pose", self._on_pose, pose_qos)
+        self.create_subscription(TwistStamped, "/mavros/local_position/velocity_local", self._on_vel, pose_qos)
         self.create_subscription(String, "/lander/state", self._on_lander, 10)
         self.create_subscription(HomePosition, "/mavros/home_position/home", self._on_home, 10)
         self.wp_clear_cli = self.create_client(WaypointClear, "/mavros/mission/clear")
@@ -133,6 +194,39 @@ class ControlCepNode(Node):
         self.wp_cur_cli = self.create_client(WaypointSetCurrent, "/mavros/mission/set_current")
         self.set_mode_cli = self.create_client(SetMode, "/mavros/set_mode")
         self.arm_cli = self.create_client(CommandBool, "/mavros/cmd/arming")
+        self.param_get_cli = self.create_client(GetParameters, "/mavros/param/get_parameters")
+        self.param_pull_cli = self.create_client(ParamPull, "/mavros/param/pull")
+
+    def sync_px4_descent_params(self):
+        names = list(DEFAULT_DESCENT_PARAMS.keys())
+        dp = dict(DEFAULT_DESCENT_PARAMS)
+        synced = set()
+        pulled = False
+        deadline = time.monotonic() + 12.0
+        while len(synced) < len(names) and time.monotonic() < deadline:
+            res = call_srv(self.param_get_cli, GetParameters.Request(names=names), timeout=3.0)
+            if res and len(res.values) == len(names):
+                for name, v in zip(names, res.values):
+                    if v.type == ParameterType.PARAMETER_DOUBLE:
+                        val = float(v.double_value)
+                    elif v.type == ParameterType.PARAMETER_INTEGER:
+                        val = float(v.integer_value)
+                    else:
+                        continue
+                    ok = math.isfinite(val) and (val >= 0.0 if "ALT" in name else val > 0.0)
+                    if ok:
+                        dp[name] = val
+                        synced.add(name)
+            if len(synced) < len(names):
+                if not pulled:
+                    call_srv(self.param_pull_cli, ParamPull.Request(force_pull=False), timeout=3.0)
+                    pulled = True
+                time.sleep(1.0)
+        if len(synced) < len(names):
+            missing = [n for n in names if n not in synced]
+            self.get_logger().warn(f"PX4 params missing {missing} — using fallback for those")
+        self.get_logger().info(f"Synced PX4 descent params ({len(synced)}/{len(names)}): {dp}")
+        return dp
 
     def _on_state(self, m):
         with self._lock:
@@ -146,6 +240,10 @@ class ControlCepNode(Node):
         p = m.pose.position
         with self._lock:
             self.pos = (float(p.x), float(p.y), float(p.z))
+
+    def _on_vel(self, m):
+        with self._lock:
+            self.vz = -float(m.twist.linear.z)  # positive = descending
 
     def _on_lander(self, m):
         with self._lock:
@@ -215,6 +313,8 @@ def main():
     p.add_argument("--params-file", type=str,
                    default="/home/teedee/precision_landing_ws/src/precision_landing/config/control_params.yaml")
     p.add_argument("--out-dir", type=str, default=default_out)
+    p.add_argument("--max-touchdown-vz", type=float, default=0.50,
+                   help="Max allowed touchdown vertical descent speed (m/s)")
     p.add_argument("--monitor-only", action="store_true")
     args = p.parse_args()
 
@@ -238,16 +338,18 @@ def main():
         else:
             raise RuntimeError("Timeout waiting for MAVROS / pose / home_position")
 
+        dp = node.sync_px4_descent_params()
         n_trials = 1 if args.monitor_only else max(1, args.trials)
         for trial in range(1, n_trials + 1):
             if not args.monitor_only and not node.start_mission(args.pad_x, args.pad_y, args.approach_offset_x, args.approach_offset_y):
                 node.get_logger().error(f"[Trial {trial}] Failed to start mission")
                 continue
             t0, airborne, landed, last_state, fb_cnt = time.monotonic(), False, False, "", 0
-            last_pos = (args.pad_x, args.pad_y, args.pad_z)
+            last_pos, prev_h, prev_t, td_vz = (args.pad_x, args.pad_y, args.pad_z), None, None, 0.0
             while time.monotonic() - t0 < TRIAL_TIMEOUT:
+                now_t = time.monotonic()
                 with node._lock:
-                    pos, armed, ls = node.pos, node.armed, node.lander_state
+                    pos, vz_msg, armed, ls = node.pos, node.vz, node.armed, node.lander_state
                 if pos is not None:
                     last_pos = pos
                     h = pos[2] - args.pad_z
@@ -259,8 +361,17 @@ def main():
                         node.get_logger().info(f"[T{trial}] FSM {last_state or 'INIT'} -> {ls} h={h:.2f}m r={r_m:.3f}m")
                         fb_cnt += int(ls == "FALLBACK")
                         last_state = ls
+                    if vz_msg is not None:
+                        v_down = vz_msg
+                    elif prev_h is not None and now_t > prev_t:
+                        v_down = -(h - prev_h) / (now_t - prev_t)
+                    else:
+                        v_down = 0.0
                     if ls in DESCENT_STATES:
-                        descent_pts.append((trial, h, ex_m, ey_m, r_m))
+                        descent_pts.append((trial, h, ex_m, ey_m, r_m, v_down))
+                        if h <= 0.5:
+                            td_vz = max(td_vz, v_down)
+                    prev_h, prev_t = h, now_t
                     if airborne and not armed:
                         landed = True
                         break
@@ -270,8 +381,9 @@ def main():
             td_r = math.hypot(td_x, td_y)
             trial_rows.append({
                 "trial": trial, "err_x_m": round(td_x, 4), "err_y_m": round(td_y, 4),
-                "err_r_m": round(td_r, 4), "timed_out": int(not landed),
+                "err_r_m": round(td_r, 4), "td_vz_ms": round(td_vz, 4), "timed_out": int(not landed),
                 "pass_hacc": "TIMEOUT" if not landed else ("PASS" if td_r <= fp["hacc_rad"] else "FAIL"),
+                "pass_vz": "TIMEOUT" if not landed else ("PASS" if td_vz <= args.max_touchdown_vz else "FAIL"),
                 "fallback_cnt": fb_cnt,
             })
             if trial < n_trials and not args.monitor_only:
@@ -302,13 +414,40 @@ def main():
                              "cep95_m": round(c95, 4), "max_m": round(mx, 4), "desc_r_m": round(dr, 4),
                              "in_funnel_pct": round(in_pct, 2), "status": st})
 
-        for fname, data in [("cep_by_altitude.csv", bin_rows), ("trials_summary.csv", trial_rows)]:
+        speed_rows, speed_all_pass = [], True
+        print(f"\nDESCENT SPEED (v_down m/s, limit = v_ref + 0.35):")
+        print(f"{'Bin':>7} | {'N':>5} | {'v_ref':>6} | {'Mean':>6} | {'P95':>6} | {'Max':>6} | {'Limit':>6} | Status")
+        print("-" * 68)
+        for lo in range(0, 11):
+            vpts = [pt[5] for pt in descent_pts if lo <= pt[1] < lo + 1]
+            mid = lo + 0.5
+            v_ref = target_descent_rate(mid, dp)
+            v_lim = v_ref + 0.35
+            if not vpts:
+                speed_rows.append({"alt_bin": f"{lo}-{lo+1}m", "alt_mid_m": mid, "n": 0, "v_ref_ms": round(v_ref, 4),
+                                   "v_mean_ms": 0.0, "v_p95_ms": 0.0, "v_max_ms": 0.0, "v_limit_ms": round(v_lim, 4),
+                                   "status": "NO_DATA"})
+                continue
+            varr = np.array(vpts, dtype=float)
+            v_mean, v_p95, v_max = float(np.mean(varr)), float(np.percentile(varr, 95)), float(np.max(varr))
+            v_ok = v_p95 <= v_lim
+            speed_all_pass &= v_ok
+            vst = "PASS" if v_ok else "FAIL"
+            print(f"{f'{lo}-{lo+1}m':>7} | {len(vpts):5d} | {v_ref:6.3f} | {v_mean:6.3f} | {v_p95:6.3f} | {v_max:6.3f} | {v_lim:6.3f} | {vst}")
+            speed_rows.append({"alt_bin": f"{lo}-{lo+1}m", "alt_mid_m": mid, "n": len(vpts), "v_ref_ms": round(v_ref, 4),
+                               "v_mean_ms": round(v_mean, 4), "v_p95_ms": round(v_p95, 4), "v_max_ms": round(v_max, 4),
+                               "v_limit_ms": round(v_lim, 4), "status": vst})
+
+        for fname, data in [("cep_by_altitude.csv", bin_rows),
+                            ("descent_speed_by_altitude.csv", speed_rows),
+                            ("trials_summary.csv", trial_rows)]:
             if data:
                 with open(os.path.join(args.out_dir, fname), "w", newline="") as f:
                     w = csv.DictWriter(f, fieldnames=list(data[0].keys()))
                     w.writeheader()
                     w.writerows(data)
         save_funnel_plot(descent_pts, bin_rows, fp, os.path.join(args.out_dir, "control_cep_funnel.png"))
+        save_speed_plot(descent_pts, dp, os.path.join(args.out_dir, "descent_speed_profile.png"))
 
         completed = [t for t in trial_rows if not t["timed_out"]]
         all_landed = bool(trial_rows) and len(completed) == len(trial_rows)
@@ -316,8 +455,12 @@ def main():
             arr = np.array([t["err_r_m"] for t in completed], dtype=float)
             c50, c95, mx = float(np.percentile(arr, 50)), float(np.percentile(arr, 95)), float(np.max(arr))
             td_ok = c95 <= fp["hacc_rad"]
+            td_vz_max = max(t["td_vz_ms"] for t in completed)
+            td_vz_ok = td_vz_max <= args.max_touchdown_vz
             print(f"\nTOUCHDOWN ({len(completed)}/{len(trial_rows)} landed): CEP50={c50:.3f}m CEP95={c95:.3f}m MAX={mx:.3f}m hacc={fp['hacc_rad']:.2f}m -> {'PASS' if td_ok else 'FAIL'}")
-            print(f"OVERALL: {'PASS' if (all_landed and bool(descent_pts) and all_pass and td_ok) else 'FAIL'} -> {args.out_dir}")
+            print(f"TOUCHDOWN SPEED: MAX={td_vz_max:.3f}m/s limit={args.max_touchdown_vz:.2f}m/s -> {'PASS' if td_vz_ok else 'FAIL'}")
+            overall = all_landed and bool(descent_pts) and all_pass and td_ok and speed_all_pass and td_vz_ok
+            print(f"OVERALL: {'PASS' if overall else 'FAIL'} -> {args.out_dir}")
         elif trial_rows:
             print(f"\nTOUCHDOWN: 0/{len(trial_rows)} landed (all timed out) -> FAIL")
             print(f"OVERALL: FAIL -> {args.out_dir}")

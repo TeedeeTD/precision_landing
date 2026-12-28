@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automated standalone SITL Control & Landing Funnel CEP test launcher.
+# Automated standalone SITL Control, Landing Funnel CEP & Descent Speed test launcher.
 # Launches QGC (optional) + PX4 SITL + MAVROS + sitl_precland.launch.py + rqt_image_view (optional),
 # then runs test_control_cep.py in the foreground for N precision landing trials.
 
@@ -39,7 +39,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS] [-- <test_control_cep.py args>]
 
-Bai test don le: Control & danh gia sai so CEP co nam trong pheu ha canh (desc_r / hacc_rad) hay khong.
+Bai test don le: Control, sai so CEP trong pheu ha canh (desc_r / hacc_rad) va toc do ha canh theo do cao.
 
 Options:
   --attach        Chay test_control_cep.py truc tiep tren SITL + MAVROS + precland dang chay

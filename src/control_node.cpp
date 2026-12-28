@@ -75,7 +75,8 @@ ControlNode::ControlNode(const rclcpp::NodeOptions & options)
   cli_mode_ = this->create_client<mavros_msgs::srv::SetMode>("/mavros/set_mode");
   cli_arm_ = this->create_client<mavros_msgs::srv::CommandBool>("/mavros/cmd/arming");
   cli_cmd_ = this->create_client<mavros_msgs::srv::CommandLong>("/mavros/cmd/command");
-  cli_pset_ = this->create_client<mavros_msgs::srv::ParamSet>("/mavros/param/set");
+  cli_pget_ = this->create_client<rcl_interfaces::srv::GetParameters>("/mavros/param/get_parameters");
+  cli_pset_ = this->create_client<rcl_interfaces::srv::SetParameters>("/mavros/param/set_parameters");
   cli_wp_ = this->create_client<mavros_msgs::srv::WaypointPull>("/mavros/mission/pull");
 
   loop_timer_ = this->create_wall_timer(
@@ -96,7 +97,10 @@ void ControlNode::onState(const mavros_msgs::msg::State::SharedPtr msg)
 {
   mode_ = msg->mode;
   armed_ = msg->armed;
-  if (msg->connected && !connected_) pullWaypoints();
+  if (msg->connected && !connected_) {
+    pullWaypoints();
+    syncPx4DescentParams();
+  }
   connected_ = msg->connected;
   const bool landing = (msg->mode == "AUTO.LAND") ||
     (landed_state_ == mavros_msgs::msg::ExtendedState::LANDED_STATE_LANDING);
@@ -194,13 +198,53 @@ void ControlNode::pullWaypoints()
     });
 }
 
+void ControlNode::syncPx4DescentParams()
+{
+  if (px4_sync_mask_ == 0x3F || !cli_pget_->service_is_ready()) return;
+  auto req = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  req->names = {
+    "MPC_LAND_ALT1", "MPC_LAND_ALT2", "MPC_LAND_ALT3",
+    "MPC_LAND_CRWL", "MPC_LAND_SPEED", "MPC_Z_VEL_MAX_DN",
+  };
+  call_service<rcl_interfaces::srv::GetParameters>(cli_pget_, req, "get_parameters",
+    [](ControlNode & n, const auto & res) {
+      double ControlNode::* fields[] = {
+        &ControlNode::mpc_land_alt1_, &ControlNode::mpc_land_alt2_, &ControlNode::mpc_land_alt3_,
+        &ControlNode::mpc_land_crwl_, &ControlNode::mpc_land_speed_, &ControlNode::mpc_z_vel_max_dn_,
+      };
+      const size_t count = std::min(res->values.size(), size_t(6));
+      for (size_t i = 0; i < count; ++i) {
+        const auto & v = res->values[i];
+        double val = std::numeric_limits<double>::quiet_NaN();
+        if (v.type == rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE) val = v.double_value;
+        else if (v.type == rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER) val = static_cast<double>(v.integer_value);
+        else continue;
+        // Altitudes may be 0.0; speeds must be strictly positive.
+        const bool ok = (i < 3) ? (std::isfinite(val) && val >= 0.0) : (std::isfinite(val) && val > 0.0);
+        if (ok) {
+          n.*(fields[i]) = val;
+          n.px4_sync_mask_ |= static_cast<uint8_t>(1u << i);
+        }
+      }
+      if (n.px4_sync_mask_ == 0x3F) {
+        RCLCPP_INFO(n.get_logger(),
+          "Synced PX4 descent params (6/6): ALT1=%.2f ALT2=%.2f ALT3=%.2f CRWL=%.2f SPEED=%.2f MAX_DN=%.2f",
+          n.mpc_land_alt1_, n.mpc_land_alt2_, n.mpc_land_alt3_,
+          n.mpc_land_crwl_, n.mpc_land_speed_, n.mpc_z_vel_max_dn_);
+      }
+    });
+}
+
 void ControlNode::requestDisarm(const char * reason)
 {
   RCLCPP_INFO(this->get_logger(), "%s -> force-disarm", reason);
-  auto p = std::make_shared<mavros_msgs::srv::ParamSet::Request>();
-  p->param_id = "COM_DISARM_LAND";
-  p->value.real = 0.1;
-  call_service<mavros_msgs::srv::ParamSet>(cli_pset_, p, "param_set", [](ControlNode &, const auto &) {});
+  auto req = std::make_shared<rcl_interfaces::srv::SetParameters::Request>();
+  rcl_interfaces::msg::Parameter p;
+  p.name = "COM_DISARM_LAND";
+  p.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE;
+  p.value.double_value = 0.1;
+  req->parameters.push_back(p);
+  call_service<rcl_interfaces::srv::SetParameters>(cli_pset_, req, "set_parameters", [](ControlNode &, const auto &) {});
   disarm_req_ = true;
   disarm_first_t_ = nowSec();
   sendDisarm();
@@ -223,6 +267,7 @@ void ControlNode::sendDisarm()
 
 void ControlNode::gimbalTick()
 {
+  if (px4_sync_mask_ != 0x3F) syncPx4DescentParams();
   if (!cli_cmd_->service_is_ready()) return;
   if (!gimbal_ready_) { sendCmd(1001, 1.0f, 191.0f); gimbal_ready_ = true; }
   const float pitch = (state_ != State::IDLE) ? -90.0f : 0.0f;
@@ -468,10 +513,16 @@ double ControlNode::alt() const { return std::max(0.0, pos_.z() - virtual_pad_z_
 double ControlNode::descentRate() const
 {
   const double z = alt();
-  if (z > 12.0) return 1.5;
-  if (z > 7.0) return 0.7;
-  if (z > 2.0) return 0.3 + 0.4 * ((z - 2.0) / 5.0);
-  return 0.3;
+  if (z >= mpc_land_alt1_) return mpc_z_vel_max_dn_;
+  if (z >= mpc_land_alt2_) {
+    const double t = (z - mpc_land_alt2_) / std::max(0.1, mpc_land_alt1_ - mpc_land_alt2_);
+    return mpc_land_speed_ + (mpc_z_vel_max_dn_ - mpc_land_speed_) * t;
+  }
+  if (z >= mpc_land_alt3_) {
+    const double t = (z - mpc_land_alt3_) / std::max(0.1, mpc_land_alt2_ - mpc_land_alt3_);
+    return mpc_land_crwl_ + (mpc_land_speed_ - mpc_land_crwl_) * t;
+  }
+  return mpc_land_crwl_;
 }
 double ControlNode::alignR() const { return std::clamp(align_r_bias_ + align_r_gain_ * alt(), align_r_min_, align_r_max_); }
 double ControlNode::descR() const { return std::clamp(desc_r_bias_ + desc_r_gain_ * alt(), desc_r_min_, desc_r_max_); }

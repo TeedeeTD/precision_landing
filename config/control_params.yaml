@@ -19,13 +19,17 @@
     sp_vel_max: 1.1
     sp_accel_max: 1.5
 
-    # Landing funnel (align_r < desc_r; read by test_control_cep.py)
-    align_r_min: 0.12
-    align_r_max: 1.2
-    align_r_gain: 0.09
-    align_r_bias: 0.08
-    desc_r_min: 0.15
-    desc_r_max: 1.5
-    desc_r_gain: 0.12
-    desc_r_bias: 0.10
+    # Phễu hạ cánh theo độ cao h so với pad: r(h) = clamp(bias + gain * h, min, max)
+    # Luôn giữ align_r(h) < desc_r(h) để tạo trễ (hysteresis) chống dao động giữa APPROACH và DESCEND.
+    # Cổng căn tâm (APPROACH -> DESCEND_ABOVE_TARGET)
+    align_r_min: 0.12   # Bán kính tối thiểu khi bay thấp (m)
+    align_r_max: 1.2    # Bán kính tối đa khi bay cao (m)
+    align_r_gain: 0.09  # Độ mở phễu theo độ cao (m sai số / 1m cao)
+    align_r_bias: 0.08  # Biên cộng cố định tại h = 0 (m)
+    # Cổng cho phép hạ độ cao trong pha DESCEND_ABOVE_TARGET (lệch hơn sẽ Z-lock)
+    desc_r_min: 0.15    # Bán kính tối thiểu khi bay thấp (m)
+    desc_r_max: 1.5     # Bán kính tối đa khi bay cao (m)
+    desc_r_gain: 0.12   # Độ mở phễu theo độ cao (m sai số / 1m cao)
+    desc_r_bias: 0.10   # Biên cộng cố định tại h = 0 (m)
+    # Ngưỡng sai số bán kính chạm đất để đánh giá PASS/FAIL (m, dùng trong test_control_cep.py)
     hacc_rad: 0.20
