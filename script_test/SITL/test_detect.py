@@ -191,7 +191,8 @@ class DetectTestNode(Node):
 
 def main():
     default_out = os.path.join(
-        "/home/teedee/precision_landing_ws/script_test/SITL/results",
+        os.path.dirname(os.path.abspath(__file__)),
+        "results",
         f"detect_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
     )
     p = argparse.ArgumentParser(description="SITL ArUco Fractal detection test (11.0m -> 0.5m, 3s hold).")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automated standalone SITL detection test launcher.
-# Launches PX4 SITL + MAVROS + camera bridges + aruco_fractal_tracker (NO offboard_precland_controller),
+# Launches PX4 SITL + MAVROS + camera bridges + detect_node (NO control_node),
 # then runs test_detect.py in the foreground (11.0m -> 0.5m, step 0.5m, hold 3s, 1 image/altitude).
 
 set -euo pipefail
@@ -76,7 +76,7 @@ SHUTDOWN_FILE=""
 SLEEP_PID=""
 CLEANING_UP=0
 TERMINAL_CMD=""
-SITL_CLEANUP_PATTERN="gz sim|px4|mavros|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
+SITL_CLEANUP_PATTERN="gz sim|px4|mavros|detect_node|control_node|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
 
 kill_pattern_safe() {
   local pattern="$1"
@@ -248,15 +248,15 @@ open_terminal "DETECT T2 - MAVROS" "source /opt/ros/humble/setup.bash && ros2 la
 countdown "$DELAY_MAVROS" "kiem tra MAVROS"
 wait_for_topic_pattern "/mavros/state" "connected: true" "--qos-durability transient_local --qos-reliability reliable" "MAVROS connected"
 
-# T3: Camera bridges + aruco_fractal_tracker ONLY (NO offboard_precland_controller)
-CFG_PARAMS="${PRECLAND_WS}/install/precision_landing/share/precision_landing/config/offboard_precland_params.yaml"
+# T3: Camera bridges + detect_node ONLY (NO control_node)
+CFG_PARAMS="${PRECLAND_WS}/install/precision_landing/share/precision_landing/config/detect_params.yaml"
 CFG_MARKER="${PRECLAND_WS}/install/precision_landing/share/precision_landing/config/custom_fractal.yml"
 CMD_T3="source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/setup.bash\"; \
 ros2 run ros_gz_bridge parameter_bridge /clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock & \
 ros2 run ros_gz_image image_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image:=/gimbal_camera & \
 ros2 run ros_gz_bridge parameter_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info:=/gimbal_camera/camera_info & \
-ros2 run precision_landing aruco_fractal_tracker --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r poses_output_topic:=/aruco_fractal_tracker/poses -r target_output_topic:=/landing/target_camera"
-open_terminal "DETECT T3 - Bridges + Tracker (No Controller)" "$CMD_T3"
+ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r poses_output_topic:=/aruco_fractal_tracker/poses -r target_output_topic:=/landing/target_camera"
+open_terminal "DETECT T3 - Bridges + detect_node (No Control)" "$CMD_T3"
 countdown "$DELAY_TRACKER" "chay test_detect.py"
 
 if [[ "$SKIP_RQT" -eq 0 ]]; then
@@ -264,7 +264,7 @@ if [[ "$SKIP_RQT" -eq 0 ]]; then
 fi
 
 wait_for_topic_pattern "/mavros/home_position/home" "latitude:" "" "PX4 EKF/GPS home"
-wait_for_topic_pattern "/landing/target_camera" "tag_id:" "" "aruco_fractal_tracker"
+wait_for_topic_pattern "/landing/target_camera" "tag_id:" "" "detect_node"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo -e "${CYAN}[DRY-RUN] Run in foreground:${NC}"

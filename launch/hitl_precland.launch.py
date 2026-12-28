@@ -5,7 +5,8 @@ from ament_index_python.packages import get_package_share_directory
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('precision_landing')
-    offboard_params_file = os.path.join(pkg_share, 'config', 'offboard_precland_params.yaml')
+    detect_params_file = os.path.join(pkg_share, 'config', 'detect_params.yaml')
+    control_params_file = os.path.join(pkg_share, 'config', 'control_params.yaml')
 
     # Node giải nén ảnh (compressed -> raw) cục bộ trên Jetson để tiết kiệm băng thông mạng Wifi
     decompress_node = Node(
@@ -24,12 +25,12 @@ def generate_launch_description():
     )
 
     # Node dò tìm mục tiêu hạ cánh chạy trên Jetson (HITL)
-    tracker_node = Node(
+    detect_node = Node(
         package='precision_landing',
-        executable='aruco_fractal_tracker',
-        name='aruco_fractal_tracker',
+        executable='detect_node',
+        name='detect_node',
         parameters=[
-            offboard_params_file,
+            detect_params_file,
             {
                 'marker_configuration': os.path.join(
                     pkg_share,
@@ -50,12 +51,12 @@ def generate_launch_description():
     )
 
     # Node điều khiển UAV bám đuổi & hạ cánh chính xác chạy trên Jetson (HITL)
-    controller_node = Node(
+    control_node = Node(
         package='precision_landing',
-        executable='offboard_precland_controller',
-        name='offboard_precland_controller',
+        executable='control_node',
+        name='control_node',
         parameters=[
-            offboard_params_file,
+            control_params_file,
             {
                 'use_sim_time': True,
                 'align_yaw_to_tag': True
@@ -82,7 +83,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         decompress_node,
-        tracker_node,
-        controller_node,
+        detect_node,
+        control_node,
         debug_compress_node
     ])

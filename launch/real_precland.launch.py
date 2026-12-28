@@ -22,7 +22,8 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     pkg_share = get_package_share_directory('precision_landing')
     rtsp_params_file = os.path.join(pkg_share, 'config', 'rtsp_publisher_params.yaml')
-    offboard_params_file = os.path.join(pkg_share, 'config', 'offboard_precland_params.yaml')
+    detect_params_file = os.path.join(pkg_share, 'config', 'detect_params.yaml')
+    control_params_file = os.path.join(pkg_share, 'config', 'control_params.yaml')
     default_marker_config = os.path.join(pkg_share, 'config', 'custom_fractal.yml')
 
     # ── Launch Arguments ────────────────────────────────────────────
@@ -74,13 +75,13 @@ def generate_launch_description():
                 extra_arguments=[{'use_intra_process_comm': True}],
             ),
 
-            # 2. ArUco Fractal Tracker (Multi-level target detection & 3D pose estimation)
+            # 2. Detect Node (Multi-level target detection & 3D pose estimation)
             ComposableNode(
                 package='precision_landing',
-                plugin='fractal_tracker::ArucoFractalTracker',
-                name='aruco_fractal_tracker',
+                plugin='precision_landing::DetectNode',
+                name='detect_node',
                 parameters=[
-                    offboard_params_file,
+                    detect_params_file,
                     {
                         'marker_configuration': LaunchConfiguration('marker_configuration'),
                         'use_sim_time': False,
@@ -96,17 +97,16 @@ def generate_launch_description():
                 extra_arguments=[{'use_intra_process_comm': True}],
             ),
 
-            # 3. Offboard Precision Landing Controller (FSM Guidance to PX4 via MAVROS)
+            # 3. Control Node (FSM Guidance to PX4 via MAVROS)
             ComposableNode(
                 package='precision_landing',
-                plugin='precision_landing::OffboardPreclandController',
-                name='offboard_precland_controller',
+                plugin='precision_landing::ControlNode',
+                name='control_node',
                 parameters=[
-                    offboard_params_file,
+                    control_params_file,
                     {
                         'use_sim_time': False,
                         'target_topic': '/siyi/landing_target',
-                        'target_pose_topic': '/siyi/fractal_pose',
                         'align_yaw_to_tag': True,
                     }
                 ],

@@ -81,7 +81,7 @@ SHUTDOWN_FILE=""
 SLEEP_PID=""
 CLEANING_UP=0
 TERMINAL_CMD=""
-SITL_CLEANUP_PATTERN="gz sim|px4|mavros|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
+SITL_CLEANUP_PATTERN="gz sim|px4|mavros|detect_node|control_node|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
 
 kill_pattern_safe() {
   local pattern="$1"
@@ -253,7 +253,7 @@ open_terminal "CTRL T2 - MAVROS" "source /opt/ros/humble/setup.bash && ros2 laun
 countdown "$DELAY_MAVROS" "kiem tra MAVROS"
 wait_for_topic_pattern "/mavros/state" "connected: true" "--qos-durability transient_local --qos-reliability reliable" "MAVROS connected"
 
-# T3: Full SITL Precland (bridges + tracker + offboard_precland_controller)
+# T3: Full SITL Precland (bridges + detect_node + control_node)
 open_terminal "CTRL T3 - SITL Precland" "source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/setup.bash\" && ros2 launch precision_landing sitl_precland.launch.py"
 countdown "$DELAY_PRECLAND" "chay test_control_cep.py"
 

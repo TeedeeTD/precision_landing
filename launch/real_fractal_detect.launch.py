@@ -34,7 +34,7 @@ def _maybe_start_mavros(context):
 def generate_launch_description():
     pkg_share = get_package_share_directory('precision_landing')
     rtsp_params_file = os.path.join(pkg_share, 'config', 'rtsp_publisher_params.yaml')
-    offboard_params_file = os.path.join(pkg_share, 'config', 'offboard_precland_params.yaml')
+    detect_params_file = os.path.join(pkg_share, 'config', 'detect_params.yaml')
 
     # ── Launch Arguments ────────────────────────────────────────────
 
@@ -72,13 +72,13 @@ def generate_launch_description():
             ),
             ComposableNode(
                 package='precision_landing',
-                plugin='fractal_tracker::ArucoFractalTracker',
-                name='aruco_fractal_tracker',
+                plugin='precision_landing::DetectNode',
+                name='detect_node',
                 parameters=[
-                    offboard_params_file,
+                    detect_params_file,
                     {
                         'marker_configuration': os.path.join(
-                            get_package_share_directory('precision_landing'),
+                            pkg_share,
                             'config',
                             'custom_fractal.yml'
                         ),

@@ -1,0 +1,17 @@
+/**:
+  ros__parameters:
+    # --- Marker & Camera ---
+    marker_configuration: "config/custom_fractal.yml"
+    marker_size: 0.50
+
+    # --- Tracker Quality Filters ---
+    min_tracking_z: 0.15
+    max_tracking_z: 20.0
+    max_pose_jump_m: 2.0
+    acquire_good_frames: 8
+    lost_bad_frames: 10
+
+    # --- Debug Output ---
+    publish_annotated_image: true
+    show_latency_overlay: true
+    latency_warn_ms: 100.0

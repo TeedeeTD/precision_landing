@@ -34,31 +34,31 @@ find_library(ARUCO_LIBRARY
 )
 get_filename_component(ARUCO_LIBRARY_DIR "${ARUCO_LIBRARY}" DIRECTORY)
 
-# ── 1. Fractal Tracker Component & Executable ────────────────────────
-add_library(aruco_fractal_tracker_node SHARED src/aruco_fractal_tracker_node.cpp)
-target_link_libraries(aruco_fractal_tracker_node "${ARUCO_LIBRARY}")
-set_target_properties(aruco_fractal_tracker_node PROPERTIES
+# ── 1. Detect Node Component & Executable ────────────────────────────
+add_library(detect_node_lib SHARED src/detect_node.cpp)
+target_link_libraries(detect_node_lib "${ARUCO_LIBRARY}")
+set_target_properties(detect_node_lib PROPERTIES
   BUILD_RPATH "${ARUCO_LIBRARY_DIR}"
   INSTALL_RPATH "${ARUCO_LIBRARY_DIR}"
 )
-ament_target_dependencies(aruco_fractal_tracker_node 
-  rclcpp 
-  geometry_msgs 
-  sensor_msgs 
+ament_target_dependencies(detect_node_lib
+  rclcpp
+  geometry_msgs
+  sensor_msgs
   std_msgs
   dib_msgs
-  rclcpp_components 
-  aruco 
+  rclcpp_components
+  aruco
   OpenCV
   tf2
   tf2_geometry_msgs
   tf2_ros
 )
-rclcpp_components_register_nodes(aruco_fractal_tracker_node "fractal_tracker::ArucoFractalTracker")
+rclcpp_components_register_nodes(detect_node_lib "precision_landing::DetectNode")
 
-add_executable(aruco_fractal_tracker src/aruco_fractal_tracker_node_main.cpp)
-target_link_libraries(aruco_fractal_tracker aruco_fractal_tracker_node)
-set_target_properties(aruco_fractal_tracker PROPERTIES
+add_executable(detect_node src/detect_node_main.cpp)
+target_link_libraries(detect_node detect_node_lib)
+set_target_properties(detect_node PROPERTIES
   BUILD_RPATH "${ARUCO_LIBRARY_DIR}"
   INSTALL_RPATH "${ARUCO_LIBRARY_DIR}"
 )
@@ -76,9 +76,9 @@ rclcpp_components_register_nodes(rtsp_publisher_node "precision_landing::RtspPub
 add_executable(rtsp_publisher src/rtsp_publisher_main.cpp)
 target_link_libraries(rtsp_publisher rtsp_publisher_node)
 
-# ── 3. Offboard Precland Controller Component & Executable ─────────────
-add_library(offboard_precland_controller_node SHARED src/offboard_precland_controller.cpp)
-ament_target_dependencies(offboard_precland_controller_node
+# ── 3. Control Node Component & Executable ───────────────────────────
+add_library(control_node_lib SHARED src/control_node.cpp)
+ament_target_dependencies(control_node_lib
   rclcpp
   geometry_msgs
   sensor_msgs
@@ -90,10 +90,10 @@ ament_target_dependencies(offboard_precland_controller_node
   tf2_geometry_msgs
   tf2_ros
 )
-rclcpp_components_register_nodes(offboard_precland_controller_node "precision_landing::OffboardPreclandController")
+rclcpp_components_register_nodes(control_node_lib "precision_landing::ControlNode")
 
-add_executable(offboard_precland_controller src/offboard_precland_controller_main.cpp)
-target_link_libraries(offboard_precland_controller offboard_precland_controller_node)
+add_executable(control_node src/control_node_main.cpp)
+target_link_libraries(control_node control_node_lib)
 
 # ── 4. Image to RTSP Component & Executable ───────────────────────────
 add_library(image_to_rtsp_node SHARED src/image_to_rtsp.cpp)
@@ -124,9 +124,9 @@ install(
 
 install(
   TARGETS 
-    aruco_fractal_tracker_node
+    detect_node_lib
     rtsp_publisher_node
-    offboard_precland_controller_node
+    control_node_lib
     image_to_rtsp_node
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
@@ -136,9 +136,9 @@ install(
 
 install(
   TARGETS 
-    aruco_fractal_tracker
+    detect_node
     rtsp_publisher
-    offboard_precland_controller
+    control_node
     image_to_rtsp
     precland_container
   RUNTIME DESTINATION lib/${PROJECT_NAME}
@@ -157,9 +157,9 @@ install(
 
 # Export info
 ament_export_libraries(
-  aruco_fractal_tracker_node
+  detect_node_lib
   rtsp_publisher_node
-  offboard_precland_controller_node
+  control_node_lib
   image_to_rtsp_node
 )
 

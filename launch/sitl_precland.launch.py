@@ -6,7 +6,8 @@ import os
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('precision_landing')
-    offboard_params_file = os.path.join(pkg_share, 'config', 'offboard_precland_params.yaml')
+    detect_params_file = os.path.join(pkg_share, 'config', 'detect_params.yaml')
+    control_params_file = os.path.join(pkg_share, 'config', 'control_params.yaml')
 
 
 
@@ -41,14 +42,15 @@ def generate_launch_description():
         output='screen'
     )
 
-    tracker_node = Node(
+    detect_node = Node(
         package='precision_landing',
-        executable='aruco_fractal_tracker',
+        executable='detect_node',
+        name='detect_node',
         parameters=[
-            offboard_params_file,
+            detect_params_file,
             {
                 'marker_configuration': os.path.join(
-                    get_package_share_directory('precision_landing'),
+                    pkg_share,
                     'config',
                     'custom_fractal.yml'
                 ),
@@ -65,11 +67,12 @@ def generate_launch_description():
         output='screen'
     )
 
-    controller_node = Node(
+    control_node = Node(
         package='precision_landing',
-        executable='offboard_precland_controller',
+        executable='control_node',
+        name='control_node',
         parameters=[
-            offboard_params_file,
+            control_params_file,
             {
                 'use_sim_time': True,
                 'align_yaw_to_tag': True
@@ -82,6 +85,6 @@ def generate_launch_description():
         image_bridge_node,
         clock_bridge_node,
         camera_info_bridge_node,
-        tracker_node,
-        controller_node
+        detect_node,
+        control_node
     ])

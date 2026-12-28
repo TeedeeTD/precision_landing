@@ -144,7 +144,7 @@ done
 
 # ── Helpers ───────────────────────────────────────────────────────────
 TERMINAL_CMD=""
-SITL_CLEANUP_PATTERN="gz sim|px4|mavros|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
+SITL_CLEANUP_PATTERN="gz sim|px4|mavros|detect_node|control_node|tracker|lander|offboard_precland|aruco_fractal|rqt_image_view|ros_gz|plan_upload|telemetry_node"
 
 kill_pattern_safe() {
   local pattern="$1"

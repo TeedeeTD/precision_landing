@@ -201,7 +201,8 @@ class ControlCepNode(Node):
 
 def main():
     default_out = os.path.join(
-        "/home/teedee/precision_landing_ws/script_test/SITL/results",
+        os.path.dirname(os.path.abspath(__file__)),
+        "results",
         f"control_cep_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
     )
     p = argparse.ArgumentParser(description="SITL Control CEP vs Landing Funnel test (3-panel plot).")
@@ -212,7 +213,7 @@ def main():
     p.add_argument("--approach-offset-x", type=float, default=0.0)
     p.add_argument("--approach-offset-y", type=float, default=0.0)
     p.add_argument("--params-file", type=str,
-                   default="/home/teedee/precision_landing_ws/src/precision_landing/config/offboard_precland_params.yaml")
+                   default="/home/teedee/precision_landing_ws/src/precision_landing/config/control_params.yaml")
     p.add_argument("--out-dir", type=str, default=default_out)
     p.add_argument("--monitor-only", action="store_true")
     args = p.parse_args()
