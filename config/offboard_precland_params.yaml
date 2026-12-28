@@ -78,14 +78,14 @@
     filter_window: 7
 
     # --- Dynamic Gates ---
-    align_r_min: 0.25
-    align_r_max: 4.0
-    align_r_gain: 0.20
-    align_r_bias: 0.15
+    align_r_min: 0.12
+    align_r_max: 1.2
+    align_r_gain: 0.09
+    align_r_bias: 0.08
     desc_r_min: 0.15
-    desc_r_max: 2.0
-    desc_r_gain: 0.15
-    desc_r_bias: 0.12
+    desc_r_max: 1.5
+    desc_r_gain: 0.12
+    desc_r_bias: 0.10
     reject_r_min: 1.0
     reject_r_max: 5.0
     reject_r_gain: 0.50

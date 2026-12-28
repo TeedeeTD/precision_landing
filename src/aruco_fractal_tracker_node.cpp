@@ -609,7 +609,11 @@ void ArucoFractalTracker::imageCallback(const sensor_msgs::msg::Image::SharedPtr
 
   try
   {
-    image_pub_->publish(*precision_landing::matToImageMsg(cv_ptr->image, msg->header, "mono8"));
+    const std::string out_encoding =
+      (cv_ptr->image.channels() == 1)
+        ? "mono8"
+        : (msg->encoding == "rgb8" ? "rgb8" : "bgr8");
+    image_pub_->publish(*precision_landing::matToImageMsg(cv_ptr->image, msg->header, out_encoding));
   }
   catch (const std::exception& e)
   {
