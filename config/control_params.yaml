@@ -18,6 +18,9 @@
     final_alt: 0.2
     sp_vel_max: 1.1
     sp_accel_max: 1.5
+    servo_gain_low: 0.10      # Gain bám tâm ngang khi bay thấp (h <= 5m)
+    servo_gain_high: 0.20     # Gain bám tâm ngang khi bay cao (h >= 8m, nội suy tuyến tính 5-8m)
+    final_descent_rate: 0.20  # Tốc độ hạ mù (m/s) trong pha FINAL_APPROACH
 
     # Phễu hạ cánh theo độ cao h so với pad: r(h) = clamp(bias + gain * h, min, max)
     # Luôn giữ align_r(h) < desc_r(h) để tạo trễ (hysteresis) chống dao động giữa APPROACH và DESCEND.

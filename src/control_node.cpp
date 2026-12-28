@@ -17,7 +17,7 @@ namespace
 // Core internal constants kept out of YAML to keep tuning surface minimal.
 constexpr double kTargetTimeout = 5.0, kLossGrace = 1.5, kPoseClockMaxGap = 0.5;
 constexpr double kAlignTimeout = 10.0, kSearchTimeout = 10.0, kFinalTimeout = 8.0;
-constexpr double kAbortAlt = 0.3, kLowAltMaxErr = 0.10, kFinalRate = 0.2, kFinalStep = 0.05;
+constexpr double kAbortAlt = 0.3, kLowAltMaxErr = 0.10, kFinalStep = 0.05;
 constexpr double kMaxAlignStep = 0.45, kMaxDescentStep = 0.35, kPadEma = 0.2, kPadStep = 0.02;
 constexpr double kYawEma = 0.15, kYawFreezeAlt = 1.0, kStallThresh = 0.20, kWatchdogMax = 0.20;
 constexpr int kTrackConfirm = 10, kAlignConfirm = 10, kMaxSearch = 3;
@@ -45,6 +45,9 @@ ControlNode::ControlNode(const rclcpp::NodeOptions & options)
   final_alt_ = this->declare_parameter<double>("final_alt", 0.2);
   vel_max_ = this->declare_parameter<double>("sp_vel_max", 1.1);
   accel_max_ = this->declare_parameter<double>("sp_accel_max", 1.5);
+  servo_gain_low_ = this->declare_parameter<double>("servo_gain_low", 0.10);
+  servo_gain_high_ = this->declare_parameter<double>("servo_gain_high", 0.20);
+  final_descent_rate_ = this->declare_parameter<double>("final_descent_rate", 0.20);
   align_r_min_ = this->declare_parameter<double>("align_r_min", 0.12);
   align_r_max_ = this->declare_parameter<double>("align_r_max", 1.2);
   align_r_gain_ = this->declare_parameter<double>("align_r_gain", 0.09);
@@ -424,7 +427,7 @@ void ControlNode::controlLoop()
         break;
       }
       const double elapsed = now - final_t0_;
-      const double exp_drop = kFinalRate * elapsed;
+      const double exp_drop = final_descent_rate_ * elapsed;
       const double act_drop = final_entry_z_ - pos_.z();
       if (landed_state_ == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND) {
         requestDisarm("ON_GROUND"); break;
@@ -492,7 +495,7 @@ tf2::Vector3 ControlNode::servoSetpoint(double z_sp, double max_step) const
   const auto tgt = target_filt_.has_value() ? target_filt_ : target_;
   if (!tgt) return tf2::Vector3(pos_.x(), pos_.y(), z_sp);
   const double t = std::clamp((alt() - 5.0) / 3.0, 0.0, 1.0);
-  const double gain = 0.10 * (1.0 - t) + 0.20 * t;
+  const double gain = servo_gain_low_ * (1.0 - t) + servo_gain_high_ * t;
   double dx = gain * (tgt->first - pos_.x()), dy = gain * (tgt->second - pos_.y());
   if (const double d = std::hypot(dx, dy); d > max_step) { dx *= max_step / d; dy *= max_step / d; }
   return tf2::Vector3(pos_.x() + dx, pos_.y() + dy, z_sp);
