@@ -300,6 +300,7 @@ void ControlNode::transition(State next)
     final_entry_z_ = pos_.z();
     final_t0_ = nowSec();
   } else if (next == State::SEARCH) {
+    hold_pos_ = pos_;
     search_t0_ = nowSec();
   }
 }
@@ -386,6 +387,11 @@ void ControlNode::controlLoop()
 
     case State::DESCEND_ABOVE_TARGET: {
       if (!targetFresh()) {
+        if ((alt() <= final_alt_ + 0.15 || alt() <= kAbortAlt) && rel_err_ <= descR()) {
+          RCLCPP_INFO(this->get_logger(), "DESCEND target stale near ground & pad: age=%.2f alt=%.2f err=%.2f gate=%.2f -> FINAL_APPROACH",
+            now - last_target_t_, alt(), rel_err_, descR());
+          transition(State::FINAL_APPROACH); break;
+        }
         RCLCPP_WARN(this->get_logger(), "DESCEND target stale: age=%.2f alt=%.2f", now - last_target_t_, alt());
         transition(State::SEARCH); break;
       }
@@ -451,7 +457,7 @@ void ControlNode::controlLoop()
       const double elapsed = search_t0_ ? (now - *search_t0_) : 0.0;
       if (targetFresh() && track_cnt_ >= kTrackConfirm) { transition(State::APPROACH); break; }
       if (elapsed <= kLossGrace) {
-        sp_ = pos_;
+        sp_ = hold_pos_.value_or(pos_);
       } else if (alt() <= kAbortAlt || pos_.z() < final_alt_ + 0.5) {
         transition(State::FINAL_APPROACH); break;
       } else {
