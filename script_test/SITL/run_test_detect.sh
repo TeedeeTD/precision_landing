@@ -255,7 +255,7 @@ CMD_T3="source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/set
 ros2 run ros_gz_bridge parameter_bridge /clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock & \
 ros2 run ros_gz_image image_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image:=/gimbal_camera & \
 ros2 run ros_gz_bridge parameter_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info:=/gimbal_camera/camera_info & \
-ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r poses_output_topic:=/aruco_fractal_tracker/poses -r target_output_topic:=/landing/target_camera"
+ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r target_output_topic:=/landing/target_camera"
 open_terminal "DETECT T3 - Bridges + detect_node (No Control)" "$CMD_T3"
 countdown "$DELAY_TRACKER" "chay test_detect.py"
 

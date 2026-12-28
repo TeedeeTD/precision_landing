@@ -61,7 +61,6 @@ def generate_launch_description():
             ('image_input_topic', '/gimbal_camera'),
             ('camera_info_topic', '/gimbal_camera/camera_info'),
             ('image_output_topic', '/landing/annotated_image'),
-            ('poses_output_topic', '/aruco_fractal_tracker/poses'),
             ('target_output_topic', '/landing/target_camera')
         ],
         output='screen'

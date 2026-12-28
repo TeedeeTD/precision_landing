@@ -1,9 +1,7 @@
 /**:
   ros__parameters:
-    # --- Physical / Mount Configs ---
-    camera_x_to_body_east_sign: 1.0
-    camera_y_to_body_north_sign: -1.0
-    camera_yaw_frame: "body"
+    # Contract & camera mount (base_link -> camera_optical_frame)
+    target_topic: "/landing/target_camera"
     camera_offset_x: 0.157
     camera_offset_y: 0.0
     camera_offset_z: -0.15
@@ -11,55 +9,17 @@
     camera_mount_pitch: 0.0
     camera_mount_yaw: -90.0
 
-    # --- Input Contract ---
-    target_topic: "/landing/target_camera"
-
-    # --- Yaw Control ---
-    align_yaw_to_tag: true
-    tag_yaw_sign: 1.0
-    tag_yaw_offset: 0.0
-    yaw_slew_rate: 0.6
-    yaw_lock_samples: 30
-    yaw_lock_alt: 7.0
-    yaw_lock_alt_2: 3.0
-    yaw_lock_timeout: 10.0
-    yaw_lock_min_samples: 10
-
-    # --- Mode / Limits ---
-    land_mode: 2
-    abort_alt: 0.3
-    final_alt: 0.2
-    final_approach_timeout: 8.0
-    final_descent_rate: 0.2
-    final_align_step: 0.05
-
-    # --- FSM Configuration Constants ---
+    # Core flight tuning
     ctrl_hz: 30
-    target_timeout: 5.0
-    tracking_confirm: 10
-    align_confirm: 10
-    align_timeout: 10.0
-    search_timeout: 10.0
-    max_search: 3
-    hacc_rad: 0.20
-    max_align_step: 0.45
-    max_descent_step: 0.35
-    servo_gain_high: 0.20
-    servo_gain_low: 0.1
+    land_mode: 2
+    align_yaw_to_tag: true
+    yaw_slew_rate: 0.6
+    search_alt: 10.0
+    final_alt: 0.2
     sp_vel_max: 1.1
     sp_accel_max: 1.5
 
-    # --- PX4 Dynamic Descent Parameters ---
-    mpc_land_alt1: 12.0
-    mpc_land_alt2: 7.0
-    mpc_land_alt_crawl: 2.0
-    mpc_z_vel_max_dn: 1.5
-    mpc_land_speed: 0.7
-    mpc_land_crwl: 0.3
-    high_alt: 8.0
-    low_alt: 5.0
-
-    # --- Dynamic Gates (tightened funnel: align_r < desc_r) ---
+    # Landing funnel (align_r < desc_r; read by test_control_cep.py)
     align_r_min: 0.12
     align_r_max: 1.2
     align_r_gain: 0.09
@@ -68,12 +28,4 @@
     desc_r_max: 1.5
     desc_r_gain: 0.12
     desc_r_bias: 0.10
-    reject_r_min: 1.0
-    reject_r_max: 5.0
-    reject_r_gain: 0.50
-
-    # --- Losses and Hold ---
-    target_loss_grace: 1.5
-    low_alt_max_err: 0.1
-    search_alt: 10.0
-    search_alt_max: 11.0
+    hacc_rad: 0.20

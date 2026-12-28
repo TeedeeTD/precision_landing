@@ -52,7 +52,6 @@ ament_target_dependencies(detect_node_lib
   OpenCV
   tf2
   tf2_geometry_msgs
-  tf2_ros
 )
 rclcpp_components_register_nodes(detect_node_lib "precision_landing::DetectNode")
 
@@ -88,7 +87,6 @@ ament_target_dependencies(control_node_lib
   rclcpp_components
   tf2
   tf2_geometry_msgs
-  tf2_ros
 )
 rclcpp_components_register_nodes(control_node_lib "precision_landing::ControlNode")
 

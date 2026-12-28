@@ -1,16 +1,15 @@
 #ifndef PRECISION_LANDING__RTSP_PUBLISHER_HPP_
 #define PRECISION_LANDING__RTSP_PUBLISHER_HPP_
 
-#include <string>
-#include <vector>
-#include <memory>
-#include <thread>
 #include <atomic>
-#include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
-#include "precision_landing/cv_bridge_helper.hpp"
+#include <string>
+#include <thread>
+#include <vector>
 #include <opencv2/opencv.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include "precision_landing/cv_bridge_helper.hpp"
 
 namespace precision_landing
 {

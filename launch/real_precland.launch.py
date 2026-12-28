@@ -91,7 +91,6 @@ def generate_launch_description():
                     ('image_input_topic', '/siyi/image_raw'),
                     ('camera_info_topic', '/siyi/camera_info'),
                     ('image_output_topic', '/siyi/fractal_debug'),
-                    ('poses_output_topic', '/siyi/fractal_pose'),
                     ('target_output_topic', '/siyi/landing_target'),
                 ],
                 extra_arguments=[{'use_intra_process_comm': True}],
