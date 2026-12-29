@@ -21,6 +21,7 @@ namespace
 constexpr int kAcquireFrames = 5;
 constexpr int kJumpResetFrames = 4;
 constexpr int kLostFrames = 8;
+constexpr int kSmallIdProbePeriod = 10;
 
 void drawText(cv::Mat & img, const std::string & text, const cv::Point & pt)
 {
@@ -178,11 +179,26 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
   std::string status = "NOT FOUND";
 
   std::vector<dib::Hit> hits;
+  auto resetRoi = [&]() {
+    has_roi_ = false;
+    last_tag_id_ = -1;
+    small_id_frames_ = 0;
+  };
   try {
     const cv::Rect roi = has_roi_ ? computeRoi(last_bbox_, img.size()) : cv::Rect();
-    const bool use_roi =
+    const bool roi_valid =
       has_roi_ && roi.width >= 200 && roi.height >= 200 &&
       roi.area() < 0.60 * img.cols * img.rows;
+    bool probe_full = false;
+    if (roi_valid && last_tag_id_ > 0) {
+      if (++small_id_frames_ >= kSmallIdProbePeriod) {
+        probe_full = true;
+        small_id_frames_ = 0;
+      }
+    } else {
+      small_id_frames_ = 0;
+    }
+    const bool use_roi = roi_valid && !probe_full;
     auto shiftHits = [&](const cv::Point & off) {
       const cv::Point2f dp(static_cast<float>(off.x), static_cast<float>(off.y));
       for (auto & h : hits) {
@@ -193,15 +209,18 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
 
     if (has_distortion_ && map1_.size() == img.size()) {
       cv::Mat gray = toGray(img, msg->encoding);
-      cv::Mat undist;
-      cv::remap(gray, undist, map1_, map2_, cv::INTER_LINEAR);
       if (use_roi) {
-        hits = detector_->detect(undist(roi));
+        cv::Mat undist_roi;
+        cv::remap(gray, undist_roi, map1_(roi), map2_(roi), cv::INTER_LINEAR);
+        hits = detector_->detect(undist_roi);
         if (!hits.empty()) {
           shiftHits(roi.tl());
         }
       }
       if (hits.empty()) {
+        small_id_frames_ = 0;
+        cv::Mat undist;
+        cv::remap(gray, undist, map1_, map2_, cv::INTER_LINEAR);
         hits = detector_->detect(undist);
       }
     } else {
@@ -212,12 +231,13 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
         }
       }
       if (hits.empty()) {
+        small_id_frames_ = 0;
         hits = detector_->detect(toGray(img, msg->encoding));
       }
     }
   } catch (const std::exception & e) {
     RCLCPP_ERROR(this->get_logger(), "Detector failed: %s", e.what());
-    has_roi_ = false;
+    resetRoi();
     publishMiss(msg->header);
     return;
   }
@@ -256,6 +276,10 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
       if (acceptPose(t, reason)) {
         last_bbox_ = hitBbox(*chosen, img.size());
         has_roi_ = (last_bbox_.width > 0 && last_bbox_.height > 0);
+        last_tag_id_ = chosen->id;
+        if (chosen->id == 0) {
+          small_id_frames_ = 0;
+        }
         double r = 0.0, p = 0.0, y = 0.0;
         rot.getRPY(r, p, y);  // Exact ZYX Euler RPY for control_node reconstruction.
         dib_msgs::msg::LandingTarget6D out;
@@ -266,7 +290,7 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
         out.tag_id = chosen->id;
         target_pub_->publish(out);
       } else {
-        has_roi_ = false;
+        resetRoi();
         publishEmpty(msg->header);  // acceptPose() already updated bad_cnt_ and state_.
       }
 
@@ -283,11 +307,11 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
         last_log_ = now;
       }
     } else {
-      has_roi_ = false;
+      resetRoi();
       publishMiss(msg->header);
     }
   } else {
-    has_roi_ = false;
+    resetRoi();
     publishMiss(msg->header);
   }
 

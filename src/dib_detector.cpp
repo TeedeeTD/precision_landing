@@ -524,6 +524,7 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
   cv::dilate(e, band, cv::Mat(), {-1, -1},
              std::min(im.rows, im.cols) > 400 ? 2 : 1);
   std::array<Hit, 3> best, reserve;
+  bool outerCacheValid = false, outerCacheVal = false;
   auto submit = [&](Quad q, const char *source, bool extra = false) {
     if (!orient(q, im.size()))
       return;
@@ -548,8 +549,11 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
         v.source += soft ? "-small" : "-extended";
       }
       auto &cur = (extra || soft) ? reserve[v.id] : best[v.id];
-      if (cur.id < 0 || v.cost - .065 * sup < cur.cost - .065 * cur.support)
+      if (cur.id < 0 || v.cost - .065 * sup < cur.cost - .065 * cur.support) {
         cur = v;
+        if (!extra && !soft && v.id > 0)
+          outerCacheValid = false;
+      }
     }
   };
   // Independent contour candidates are particularly useful for the smaller
@@ -567,17 +571,31 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
       submit({P(poly[0]), P(poly[1]), P(poly[2]), P(poly[3])}, "contour");
   }
   auto outerOutOfFrame = [&]() {
+    if (outerCacheValid)
+      return outerCacheVal;
+    outerCacheValid = true;
     int id = best[1].id >= 0 ? 1 : (best[2].id >= 0 ? 2 : -1);
     if (id < 0)
-      return false;
+      return outerCacheVal = false;
     const double r = scale[0] / scale[id];
-    const auto h = mapping(best[id].corners);
-    for (int i = 0; i < 4; i++) {
-      P c = unit[i] - P(.5f, .5f);
-      if (!inside(at(h, .5 + r * c.x, .5 + r * c.y), im.size()))
-        return true;
-    }
-    return false;
+    const float margin = (id == 1 ? 8.0f : 16.0f);
+    auto exceeds = [&](const Quad &q) {
+      const auto h = mapping(q);
+      for (int i = 0; i < 4; i++) {
+        P c = unit[i] - P(.5f, .5f);
+        P p = at(h, .5 + r * c.x, .5 + r * c.y);
+        if (p.x < -margin || p.y < -margin ||
+            p.x > im.cols - 1 + margin || p.y > im.rows - 1 + margin)
+          return true;
+      }
+      return false;
+    };
+    if (!exceeds(best[id].corners))
+      return outerCacheVal = false;
+    // Refine noisy contour corners before skipping ID 0 search near borders.
+    Quad q = best[id].corners;
+    snapEdges(im, q);
+    return outerCacheVal = exceeds(q);
   };
   auto scan = [&](const cv::Mat1b &edges, int count, double scale,
                   P offset = P()) {
@@ -636,109 +654,133 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
           evalPair(extPairs[a], extPairs[b], true);
     }
   };
+  bool mainHoughRan = false;
+  auto runHoughSearch = [&](bool runMain) {
+    if (runMain && cv::countNonZero(e) < .30 * e.total()) {
+      mainHoughRan = true;
+      scan(e, std::min(e.rows, e.cols) <= 160 ? 28 : 21, 1.);
+    }
+    if (best[0].id < 0 && !outerOutOfFrame() && std::max(e.cols, e.rows) < 500 &&
+        cv::countNonZero(e) < .29 * e.total()) {
+      cv::Mat1b large, edges;
+      cv::resize(im, large, {}, 2., 2., cv::INTER_LINEAR);
+      cv::Canny(large, edges, 35, 95);
+      scan(edges, 24, 2.);
+      if (best[0].id < 0 && std::max(im.cols, im.rows) < 160) {
+        cv::resize(im, large, {}, 3., 3., cv::INTER_CUBIC);
+        cv::Canny(large, edges, 25, 75);
+        scan(edges, 26, 3.);
+      }
+    }
+    // Re-vote in compact edge clusters: long rails can dominate a full-frame
+    // accumulator.
+    if (best[0].id < 0 && !outerOutOfFrame() &&
+        std::max(im.rows, im.cols) >= 400) {
+      cv::Mat1b blobs;
+      cv::dilate(e, blobs, cv::Mat(), {-1, -1}, 4);
+      std::vector<std::vector<cv::Point>> groups;
+      cv::findContours(blobs, groups, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+      std::vector<std::pair<double, cv::Rect>> boxes;
+      for (auto &g : groups) {
+        auto r = cv::boundingRect(g);
+        int a = std::max(r.width, r.height), b = std::min(r.width, r.height);
+        if (b < 24 || a > 2.5 * b || a > 420)
+          continue;
+        int count = cv::countNonZero(e(r));
+        if (count < b * 3 || count > .31 * r.area())
+          continue;
+        auto box = cv::Rect(r.x - a / 5, r.y - a / 5, r.width + 2 * (a / 5),
+                            r.height + 2 * (a / 5)) &
+                   cv::Rect(0, 0, im.cols, im.rows);
+        boxes.emplace_back(count / std::sqrt(double(r.area())), box);
+      }
+      std::sort(boxes.begin(), boxes.end(),
+                [](const auto &a, const auto &b) { return a.first > b.first; });
+      for (size_t i = 0; i < std::min<size_t>(boxes.size(), 5) && best[0].id < 0;
+           i++) {
+        auto r = boxes[i].second;
+        scan(e(r), 24, 1., P(r.tl()));
+        if (best[0].id < 0 && r.width < 280) {
+          cv::Mat1b large, edges;
+          cv::resize(im(r), large, {}, 2., 2., cv::INTER_LINEAR);
+          cv::Canny(large, edges, 35, 95);
+          scan(edges, 24, 2., P(r.tl()));
+        }
+      }
+    }
+  };
   const bool strongContour =
       (best[0].id == 0 && best[0].cost <= .14 && best[0].support >= .85) ||
       (outerOutOfFrame() && best[1].id == 1 && best[1].cost <= .14 &&
        best[1].support >= .85);
-  if (!strongContour && cv::countNonZero(e) < .30 * e.total())
-    scan(e, std::min(e.rows, e.cols) <= 160 ? 28 : 21, 1.);
-  if (best[0].id < 0 && !outerOutOfFrame() && std::max(e.cols, e.rows) < 500 &&
-      cv::countNonZero(e) < .29 * e.total()) {
-    cv::Mat1b large, edges;
-    cv::resize(im, large, {}, 2., 2., cv::INTER_LINEAR);
-    cv::Canny(large, edges, 35, 95);
-    scan(edges, 24, 2.);
-    if (best[0].id < 0 && std::max(im.cols, im.rows) < 160) {
-      cv::resize(im, large, {}, 3., 3., cv::INTER_CUBIC);
-      cv::Canny(large, edges, 25, 75);
-      scan(edges, 26, 3.);
-    }
-  }
-  // Re-vote in compact edge clusters: long rails can dominate a full-frame
-  // accumulator.
-  if (best[0].id < 0 && !outerOutOfFrame() &&
-      std::max(im.rows, im.cols) >= 400) {
-    cv::Mat1b blobs;
-    cv::dilate(e, blobs, cv::Mat(), {-1, -1}, 4);
-    std::vector<std::vector<cv::Point>> groups;
-    cv::findContours(blobs, groups, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
-    std::vector<std::pair<double, cv::Rect>> boxes;
-    for (auto &g : groups) {
-      auto r = cv::boundingRect(g);
-      int a = std::max(r.width, r.height), b = std::min(r.width, r.height);
-      if (b < 24 || a > 2.5 * b || a > 420)
-        continue;
-      int count = cv::countNonZero(e(r));
-      if (count < b * 3 || count > .31 * r.area())
-        continue;
-      auto box = cv::Rect(r.x - a / 5, r.y - a / 5, r.width + 2 * (a / 5),
-                          r.height + 2 * (a / 5)) &
-                 cv::Rect(0, 0, im.cols, im.rows);
-      boxes.emplace_back(count / std::sqrt(double(r.area())), box);
-    }
-    std::sort(boxes.begin(), boxes.end(),
-              [](const auto &a, const auto &b) { return a.first > b.first; });
-    for (size_t i = 0; i < std::min<size_t>(boxes.size(), 5) && best[0].id < 0;
-         i++) {
-      auto r = boxes[i].second;
-      scan(e(r), 24, 1., P(r.tl()));
-      if (best[0].id < 0 && r.width < 280) {
-        cv::Mat1b large, edges;
-        cv::resize(im(r), large, {}, 2., 2., cv::INTER_LINEAR);
-        cv::Canny(large, edges, 35, 95);
-        scan(edges, 24, 2., P(r.tl()));
-      }
-    }
-  }
-  // Original candidates take priority. Avoid activating a new large
-  // anchor if a smaller layer was already observed independently.
-  if (best[0].id < 0 && best[1].id < 0 && best[2].id < 0 && reserve[0].id == 0)
-    best[0] = reserve[0];
-  const bool extendedMiddle = best[1].id < 0 && reserve[1].id == 1;
-  if (extendedMiddle)
-    best[1] = reserve[1];
-  std::vector<Hit> out;
-  for (auto v : best)
-    if (v.id >= 0) {
-      if (v.id == 1 && extendedMiddle && !out.empty())
-        continue;
-      refine(im, v, bits);
-      Quad snap = v.corners;
-      bool clipped = false;
-      bool fitted = snapEdges(im, snap, false, &clipped);
-      if (!fitted && !clipped && v.id != 2) {
-        fitted = snapEdges(im, snap, true, &clipped);
-      }
-      if (clipped)
-        continue;
-      if (fitted) {
-        auto improved = decode(im, snap, v.id == 2 ? 6 : 8, bits);
-        if (improved.id == v.id && improved.cost < v.cost + .01 &&
-            cv::norm(improved.corners[0] - snap[0]) < .01) {
-          improved.support = coverage(snap, band);
-          improved.source = v.source;
-          improved.inliers = v.inliers;
-          if (improved.support >= .53)
-            v = improved;
-        }
-      }
-      if (!out.empty()) {
-        const auto &base = out.front();
-        double ratio = scale[v.id] / scale[base.id],
-               tol = std::max(3., .09 * sizeOf(v.corners));
-        auto h = mapping(base.corners);
-        bool ok = true;
-        for (int i = 0; i < 4; i++) {
-          P c = unit[i] - P(.5, .5);
-          if (cv::norm(at(h, .5 + ratio * c.x, .5 + ratio * c.y) -
-                       v.corners[i]) > tol)
-            ok = false;
-        }
-        if (!ok)
+  runHoughSearch(!strongContour);
+  auto verify = [&](bool &best0Clipped) {
+    // Original candidates take priority. Avoid activating a new large
+    // anchor if a smaller layer was already observed independently.
+    auto cand = best;
+    if (cand[0].id < 0 && cand[1].id < 0 && cand[2].id < 0 && reserve[0].id == 0)
+      cand[0] = reserve[0];
+    const bool extendedMiddle = cand[1].id < 0 && reserve[1].id == 1;
+    if (extendedMiddle)
+      cand[1] = reserve[1];
+    std::vector<Hit> out;
+    for (int idx = 0; idx < 3; ++idx) {
+      auto v = cand[idx];
+      if (v.id >= 0) {
+        if (v.id == 1 && extendedMiddle && !out.empty())
           continue;
+        refine(im, v, bits);
+        Quad snap = v.corners;
+        bool clipped = false;
+        bool fitted = snapEdges(im, snap, false, &clipped);
+        if (!fitted && !clipped && v.id != 2) {
+          fitted = snapEdges(im, snap, true, &clipped);
+        }
+        if (clipped) {
+          if (idx == 0)
+            best0Clipped = true;
+          best[idx] = Hit{};
+          if (idx > 0)
+            outerCacheValid = false;
+          continue;
+        }
+        if (fitted) {
+          auto improved = decode(im, snap, v.id == 2 ? 6 : 8, bits);
+          if (improved.id == v.id && improved.cost < v.cost + .01 &&
+              cv::norm(improved.corners[0] - snap[0]) < .01) {
+            improved.support = coverage(snap, band);
+            improved.source = v.source;
+            improved.inliers = v.inliers;
+            if (improved.support >= .53)
+              v = improved;
+          }
+        }
+        if (!out.empty()) {
+          const auto &base = out.front();
+          double ratio = scale[v.id] / scale[base.id],
+                 tol = std::max(3., .09 * sizeOf(v.corners));
+          auto h = mapping(base.corners);
+          bool ok = true;
+          for (int i = 0; i < 4; i++) {
+            P c = unit[i] - P(.5, .5);
+            if (cv::norm(at(h, .5 + ratio * c.x, .5 + ratio * c.y) -
+                         v.corners[i]) > tol)
+              ok = false;
+          }
+          if (!ok)
+            continue;
+        }
+        out.push_back(v);
       }
-      out.push_back(v);
     }
+    return out;
+  };
+  bool best0Clipped = false;
+  std::vector<Hit> out = verify(best0Clipped);
+  if (!mainHoughRan && (out.empty() || (best0Clipped && !outerOutOfFrame()))) {
+    runHoughSearch(true);
+    out = verify(best0Clipped);
+  }
   if (!out.empty() && std::none_of(out.begin(), out.end(),
                                    [](const Hit &v) { return v.id == 1; })) {
     auto v = guidedMiddle(im, out.front(), scale[1] / scale[out.front().id],

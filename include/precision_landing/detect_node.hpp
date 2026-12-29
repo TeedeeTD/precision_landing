@@ -49,6 +49,8 @@ private:
   tf2::Vector3 last_t_{0.0, 0.0, 0.0};
   bool has_roi_{false};
   cv::Rect last_bbox_;
+  int last_tag_id_{-1};
+  int small_id_frames_{0};
   rclcpp::Time last_log_;
 };
 
