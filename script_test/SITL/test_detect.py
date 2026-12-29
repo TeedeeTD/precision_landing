@@ -12,6 +12,7 @@ from geometry_msgs.msg import PoseStamped
 from mavros_msgs.msg import State
 from mavros_msgs.srv import CommandBool, CommandLong, SetMode
 from sensor_msgs.msg import Image
+from std_msgs.msg import Float32
 
 SETTLE_SEC, SETTLE_TOL, MOVE_TIMEOUT = 0.5, 0.15, 15.0
 
@@ -45,23 +46,91 @@ def call_srv(cli, req, timeout=4.0):
     return fut.result() if fut.done() else None
 
 
-def save_plot(rows, out_path):
+def calc_proc_stats(samples):
+    if not samples:
+        return 0, float("nan"), float("nan"), float("nan"), float("nan")
+    arr = np.asarray(samples, dtype=float)
+    return (
+        len(samples),
+        float(np.min(arr)),
+        float(np.mean(arr)),
+        float(np.percentile(arr, 90)),
+        float(np.max(arr)),
+    )
+
+
+def save_plot(rows, all_proc_ms, proc_source, out_path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+
     alts = [r["target_alt_m"] for r in rows]
     rates = [r["rate_pct"] for r in rows]
-    fig, ax = plt.subplots(figsize=(9, 4.8))
-    ax.plot(alts, rates, "o-", lw=2, color="#1565c0", label="Detection rate (%)")
-    ax.axhline(90.0, color="#2e7d32", ls="--", lw=1, label="90%")
-    ax.axhline(50.0, color="#c62828", ls="--", lw=1, label="50%")
-    ax.set(xlabel="Altitude above pad (m)", ylabel="Detection Rate (%)",
-           title="ArUco Fractal Detection Rate vs Altitude", ylim=(-5, 105))
-    ax.invert_xaxis()
-    ax.grid(True, alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
+    to_arr = lambda key: np.array([float(r[key]) if r[key] != "" else np.nan for r in rows], dtype=float)
+    p_min = to_arr("proc_min_ms")
+    p_avg = to_arr("proc_mean_ms")
+    p_p90 = to_arr("proc_p90_ms")
+    p_max = to_arr("proc_max_ms")
+
+    td, ta = sum(r["detected"] for r in rows), sum(r["total"] for r in rows)
+    overall_rate = (100.0 * td / ta) if ta else 0.0
+    gn, gmin, gavg, gp90, gmax = calc_proc_stats(all_proc_ms)
+    gfps = (1000.0 / gavg) if (gn and gavg > 0) else 0.0
+
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(11.5, 8.2), sharex=True, gridspec_kw={"height_ratios": [1.0, 1.25], "hspace": 0.18}
+    )
+
+    # Panel 1: Detection rate vs altitude
+    ax1.plot(alts, rates, "o-", lw=2.0, ms=5.5, color="#1565c0", label="Detection rate (%)")
+    ax1.axhline(90.0, color="#2e7d32", ls="--", lw=1.1, label="90%")
+    ax1.axhline(50.0, color="#c62828", ls=":", lw=1.1, label="50%")
+    ax1.set(ylabel="Detection Rate (%)", ylim=(-5, 106), title="Detection Rate vs Altitude")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(loc="lower right", fontsize=9)
+
+    # Panel 2: Per-frame processing time vs altitude (min / avg / p90 / max)
+    valid = np.isfinite(p_avg)
+    if np.any(valid):
+        va = np.asarray(alts, dtype=float)[valid]
+        ax2.fill_between(va, p_min[valid], p_max[valid], color="#90caf9", alpha=0.22, label="Min–Max range")
+        ax2.plot(va, p_max[valid], "^--", lw=1.4, ms=4.5, color="#c62828", label="Max (ms)")
+        ax2.plot(va, p_p90[valid], "s-", lw=2.0, ms=5.0, color="#ef6c00", label="P90 (ms)")
+        ax2.plot(va, p_avg[valid], "o-", lw=1.9, ms=4.8, color="#1565c0", label="Avg (ms)")
+        ax2.plot(va, p_min[valid], "v--", lw=1.4, ms=4.5, color="#2e7d32", label="Min (ms)")
+        y_hi = max(float(np.nanmax(p_max)), 36.0) * 1.18
+        ax2.set_ylim(0.0, y_hi)
+        box_txt = (
+            f"Overall ({gn} frames, {proc_source})\n"
+            f"Min : {gmin:.2f} ms\n"
+            f"Avg : {gavg:.2f} ms ({gfps:.1f} FPS)\n"
+            f"P90 : {gp90:.2f} ms\n"
+            f"Max : {gmax:.2f} ms"
+        )
+        ax2.text(
+            0.015, 0.96, box_txt, transform=ax2.transAxes,
+            va="top", ha="left", fontsize=8.8, family="monospace",
+            bbox={"boxstyle": "round,pad=0.45", "facecolor": "#ffffff", "edgecolor": "#90a4ae", "alpha": 0.93},
+        )
+    ax2.axhline(33.33, color="#6a1b9a", ls="--", lw=1.1, alpha=0.85, label="33.3 ms (30 FPS)")
+    ax2.set(xlabel="Altitude above pad (m)", ylabel="Processing Time (ms / frame)",
+            title="Per-Frame Processing Time vs Altitude (Min / Avg / P90 / Max)")
+    ax2.set_xticks(alts)
+    ax2.set_xticklabels([f"{a:.1f}" for a in alts], fontsize=8.5)
+    ax2.invert_xaxis()
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.56, 0.98), ncol=3, fontsize=8.4, framealpha=0.92)
+
+    if gn:
+        sup = (
+            f"ArUco Fractal Detection Benchmark — Rate: {overall_rate:.1f}% ({td}/{ta})  |  "
+            f"Proc Time: Min={gmin:.2f} / Avg={gavg:.2f} / P90={gp90:.2f} / Max={gmax:.2f} ms"
+        )
+    else:
+        sup = f"ArUco Fractal Detection Benchmark — Rate: {overall_rate:.1f}% ({td}/{ta})  |  Proc Time: NO DATA"
+    fig.suptitle(sup, fontsize=10.6, fontweight="bold", y=0.968)
+    fig.subplots_adjust(left=0.07, right=0.97, top=0.90, bottom=0.08)
+    fig.savefig(out_path, dpi=160)
     plt.close(fig)
 
 
@@ -73,6 +142,7 @@ class DetectTestNode(Node):
         self.pos, self.home_xy = None, None
         self.sp, self.publish_sp = (0.0, 0.0, 2.0), False
         self.measuring, self.total, self.detected, self.snap = False, 0, 0, None
+        self.proc_ms, self.fallback_ms, self.has_proc_topic, self.img_rx_times = [], [], False, {}
         self.record_path, self.recording, self.video_writer, self.video_frames = record_path, False, None, 0
         self.pad_pos, self.cur_target_alt, self.in_hold, self.frame_logs = pad_pos, None, False, []
         self.gimbal_configured = False
@@ -88,6 +158,7 @@ class DetectTestNode(Node):
         self.create_subscription(PoseStamped, "/mavros/local_position/pose", self._on_pose, pose_qos)
         self.create_subscription(Image, "/gimbal_camera", self._on_image, 10)
         self.create_subscription(LandingTarget6D, "/landing/target_camera", self._on_target, 10)
+        self.create_subscription(Float32, "/landing/proc_time_ms", self._on_proc_time, 10)
         self.sp_pub = self.create_publisher(PoseStamped, "/mavros/setpoint_position/local", 10)
         self.set_mode_cli = self.create_client(SetMode, "/mavros/set_mode")
         self.arm_cli = self.create_client(CommandBool, "/mavros/cmd/arming")
@@ -106,7 +177,13 @@ class DetectTestNode(Node):
                 self.home_xy = (float(p.x), float(p.y))
 
     def _on_image(self, msg):
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        rx_t = time.perf_counter()
         with self._lock:
+            self.img_rx_times[stamp_ns] = rx_t
+            if len(self.img_rx_times) > 120:
+                oldest = next(iter(self.img_rx_times))
+                self.img_rx_times.pop(oldest, None)
             want_snap = self.measuring and self.snap is None
             want_rec = self.recording and bool(self.record_path)
             if want_snap:
@@ -141,12 +218,25 @@ class DetectTestNode(Node):
                 self.frame_logs.append([idx, round(stamp, 6), t_alt, hold, "", "", "", "", "", "", ""])
 
     def _on_target(self, msg):
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        rx_t = time.perf_counter()
         with self._lock:
             if not self.measuring:
                 return
             self.total += 1
             if msg.tag_id >= 0:
                 self.detected += 1
+            if not self.has_proc_topic:
+                t0 = self.img_rx_times.pop(stamp_ns, None)
+                if t0 is not None and rx_t >= t0:
+                    self.fallback_ms.append((rx_t - t0) * 1000.0)
+
+    def _on_proc_time(self, msg):
+        val = float(msg.data)
+        with self._lock:
+            self.has_proc_topic = True
+            if self.measuring and math.isfinite(val) and val >= 0.0:
+                self.proc_ms.append(val)
 
     def _sp_tick(self):
         with self._lock:
@@ -251,7 +341,8 @@ def main():
     ex.add_node(node)
     spin_thread = threading.Thread(target=ex.spin, daemon=True)
     spin_thread.start()
-    rows = []
+    rows, all_proc_ms = [], []
+    used_proc_topic = False
 
     try:
         hx, hy = node.start_offboard_arm()
@@ -264,8 +355,8 @@ def main():
             with node._lock:
                 node.recording = True
 
-        print(f"\n{'Alt(m)':>7} | {'Actual(m)':>9} | {'XYErr(m)':>8} | {'Det/Tot':>10} | {'Rate(%)':>7} | Snapshot")
-        print("-" * 68)
+        print(f"\n{'Alt(m)':>6} | {'Act(m)':>6} | {'XYErr':>6} | {'Det/Tot':>9} | {'Rate%':>6} | {'Min':>6} | {'Avg':>6} | {'P90':>6} | {'Max':>6} | Snapshot")
+        print("-" * 98)
         for alt in generate_altitudes(args.start_alt, args.end_alt, args.step):
             with node._lock:
                 node.cur_target_alt = alt
@@ -275,6 +366,8 @@ def main():
             node.send_gimbal()
             with node._lock:
                 node.total = node.detected = 0
+                node.proc_ms = []
+                node.fallback_ms = []
                 node.snap = None
                 node.in_hold = True
                 node.measuring = not args.record_only
@@ -283,23 +376,36 @@ def main():
                 node.in_hold = False
                 node.measuring = False
                 det, tot, snap, cur = node.detected, node.total, node.snap, node.pos
+                p_list = list(node.proc_ms)
+                fb_list = list(node.fallback_ms)
+                used_proc_topic = used_proc_topic or bool(p_list)
 
             actual = (cur[2] - args.pad_z) if cur else alt
             xy_err = math.hypot(cur[0] - args.pad_x, cur[1] - args.pad_y) if cur else float("nan")
             if args.record_only:
-                print(f"{alt:7.1f} | {actual:9.2f} | {xy_err:8.3f} | {'-':>10s} | {'-':>7s} | recording ({node.video_frames}f)", flush=True)
+                print(f"{alt:6.1f} | {actual:6.2f} | {xy_err:6.3f} | {'-':>9s} | {'-':>6s} | {'-':>6s} | {'-':>6s} | {'-':>6s} | {'-':>6s} | recording ({node.video_frames}f)", flush=True)
                 continue
             rate = (100.0 * det / tot) if tot else 0.0
+            samples = p_list if p_list else fb_list
+            all_proc_ms.extend(samples)
+            pn, pmin, pavg, pp90, pmax = calc_proc_stats(samples)
             snap_name = f"alt_{alt:04.1f}m.png"
             if snap is not None:
                 cv2.imwrite(os.path.join(img_dir, snap_name), image_msg_to_bgr(snap))
             else:
                 snap_name = "MISSING"
-            print(f"{alt:7.1f} | {actual:9.2f} | {xy_err:8.3f} | {det:4d}/{tot:<5d} | {rate:7.1f} | {snap_name}", flush=True)
+            fmt = lambda v: f"{v:6.2f}" if math.isfinite(v) else f"{'-':>6s}"
+            print(f"{alt:6.1f} | {actual:6.2f} | {xy_err:6.3f} | {det:4d}/{tot:<4d} | {rate:6.1f} | {fmt(pmin)} | {fmt(pavg)} | {fmt(pp90)} | {fmt(pmax)} | {snap_name}", flush=True)
             rows.append({
                 "target_alt_m": alt, "actual_alt_m": round(actual, 4),
                 "xy_err_m": round(xy_err, 4), "detected": det, "total": tot,
-                "rate_pct": round(rate, 2), "snapshot": snap_name,
+                "rate_pct": round(rate, 2),
+                "proc_n": pn,
+                "proc_min_ms": round(pmin, 3) if math.isfinite(pmin) else "",
+                "proc_mean_ms": round(pavg, 3) if math.isfinite(pavg) else "",
+                "proc_p90_ms": round(pp90, 3) if math.isfinite(pp90) else "",
+                "proc_max_ms": round(pmax, 3) if math.isfinite(pmax) else "",
+                "snapshot": snap_name,
             })
 
         with node._lock:
@@ -308,13 +414,18 @@ def main():
         if args.record_only:
             print(f"\nRECORDED: {node.video_frames} frames -> {args.record_video} (+ {csv_path})")
         elif rows:
+            proc_source = "detect_node compute" if used_proc_topic else "e2e stamp fallback"
             with open(os.path.join(args.out_dir, "detect_report.csv"), "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
                 w.writeheader()
                 w.writerows(rows)
-            save_plot(rows, os.path.join(args.out_dir, "detect_rate_plot.png"))
+            save_plot(rows, all_proc_ms, proc_source, os.path.join(args.out_dir, "detect_rate_plot.png"))
             td, ta = sum(r["detected"] for r in rows), sum(r["total"] for r in rows)
-            print(f"\nOVERALL: {td}/{ta} ({(100.0 * td / ta) if ta else 0.0:.1f}%) -> {args.out_dir}")
+            gn, gmin, gavg, gp90, gmax = calc_proc_stats(all_proc_ms)
+            print(f"\nOVERALL DETECT: {td}/{ta} ({(100.0 * td / ta) if ta else 0.0:.1f}%)")
+            if gn:
+                print(f"OVERALL PROC TIME ({gn} frames, {proc_source}): min={gmin:.2f}ms avg={gavg:.2f}ms p90={gp90:.2f}ms max={gmax:.2f}ms")
+            print(f"OUTPUT: {args.out_dir}")
         call_srv(node.set_mode_cli, SetMode.Request(custom_mode="AUTO.LAND"))
         return 0
     except KeyboardInterrupt:

@@ -6,6 +6,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/float32.hpp>
 #include <tf2/LinearMath/Vector3.h>
 #include <memory>
 #include <opencv2/core.hpp>
@@ -34,6 +35,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub_;
   rclcpp::Publisher<dib_msgs::msg::LandingTarget6D>::SharedPtr target_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr proc_time_pub_;
 
   sensor_msgs::msg::CameraInfo last_info_;
   bool info_ready_{false};
@@ -45,6 +47,8 @@ private:
   uint8_t state_{dib_msgs::msg::LandingTarget6D::LOST};
   bool have_last_{false};
   tf2::Vector3 last_t_{0.0, 0.0, 0.0};
+  bool has_roi_{false};
+  cv::Rect last_bbox_;
   rclcpp::Time last_log_;
 };
 

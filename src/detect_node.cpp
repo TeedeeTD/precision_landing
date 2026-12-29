@@ -47,6 +47,41 @@ void drawHits(cv::Mat & img, const std::vector<dib::Hit> & hits)
     cv::putText(img, label, a, cv::FONT_HERSHEY_SIMPLEX, 0.75, c, 2, cv::LINE_AA);
   }
 }
+
+cv::Mat toGray(const cv::Mat & src, const std::string & encoding)
+{
+  if (encoding == "mono8") {
+    return src;
+  }
+  cv::Mat gray;
+  cv::cvtColor(src, gray, (encoding == "rgb8") ? cv::COLOR_RGB2GRAY : cv::COLOR_BGR2GRAY);
+  return gray;
+}
+
+cv::Rect hitBbox(const dib::Hit & hit, const cv::Size & sz)
+{
+  float x0 = hit.corners[0].x, x1 = hit.corners[0].x;
+  float y0 = hit.corners[0].y, y1 = hit.corners[0].y;
+  for (int i = 1; i < 4; ++i) {
+    x0 = std::min(x0, hit.corners[i].x);
+    x1 = std::max(x1, hit.corners[i].x);
+    y0 = std::min(y0, hit.corners[i].y);
+    y1 = std::max(y1, hit.corners[i].y);
+  }
+  const int ix0 = static_cast<int>(std::floor(x0));
+  const int iy0 = static_cast<int>(std::floor(y0));
+  const int ix1 = static_cast<int>(std::ceil(x1));
+  const int iy1 = static_cast<int>(std::ceil(y1));
+  return cv::Rect(ix0, iy0, ix1 - ix0, iy1 - iy0) & cv::Rect(0, 0, sz.width, sz.height);
+}
+
+cv::Rect computeRoi(const cv::Rect & bbox, const cv::Size & sz)
+{
+  const int side = std::max(200, cvRound(2.5 * std::max(bbox.width, bbox.height)));
+  const int cx = bbox.x + bbox.width / 2;
+  const int cy = bbox.y + bbox.height / 2;
+  return cv::Rect(cx - side / 2, cy - side / 2, side, side) & cv::Rect(0, 0, sz.width, sz.height);
+}
 }  // namespace
 
 DetectNode::DetectNode(const rclcpp::NodeOptions & options)
@@ -71,6 +106,7 @@ DetectNode::DetectNode(const rclcpp::NodeOptions & options)
     "image_input_topic", qos, std::bind(&DetectNode::onImage, this, std::placeholders::_1));
   target_pub_ = this->create_publisher<dib_msgs::msg::LandingTarget6D>("target_output_topic", 10);
   image_pub_ = this->create_publisher<sensor_msgs::msg::Image>("image_output_topic", 10);
+  proc_time_pub_ = this->create_publisher<std_msgs::msg::Float32>("proc_time_topic", 10);
   last_log_ = this->get_clock()->now();
 
   RCLCPP_INFO(this->get_logger(), "DetectNode ready: cfg=%s size=%.3fm z=[%.2f,%.2f] jump=%.2fm",
@@ -130,20 +166,6 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
     return;
   }
 
-  cv::Mat gray;
-  if (msg->encoding == "mono8") {
-    gray = img;
-  } else if (msg->encoding == "rgb8") {
-    cv::cvtColor(img, gray, cv::COLOR_RGB2GRAY);
-  } else {
-    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
-  }
-  if (has_distortion_ && map1_.size() == gray.size()) {
-    cv::Mat tmp;
-    cv::remap(gray, tmp, map1_, map2_, cv::INTER_LINEAR);
-    gray = tmp;
-  }
-
   const bool want_img = publish_annotated_ && image_pub_->get_subscription_count() > 0;
   cv::Mat vis;
   if (want_img) {
@@ -157,9 +179,45 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
 
   std::vector<dib::Hit> hits;
   try {
-    hits = detector_->detect(gray);
+    const cv::Rect roi = has_roi_ ? computeRoi(last_bbox_, img.size()) : cv::Rect();
+    const bool use_roi =
+      has_roi_ && roi.width >= 200 && roi.height >= 200 &&
+      roi.area() < 0.60 * img.cols * img.rows;
+    auto shiftHits = [&](const cv::Point & off) {
+      const cv::Point2f dp(static_cast<float>(off.x), static_cast<float>(off.y));
+      for (auto & h : hits) {
+        for (auto & c : h.corners) { c += dp; }
+        h.center += dp;
+      }
+    };
+
+    if (has_distortion_ && map1_.size() == img.size()) {
+      cv::Mat gray = toGray(img, msg->encoding);
+      cv::Mat undist;
+      cv::remap(gray, undist, map1_, map2_, cv::INTER_LINEAR);
+      if (use_roi) {
+        hits = detector_->detect(undist(roi));
+        if (!hits.empty()) {
+          shiftHits(roi.tl());
+        }
+      }
+      if (hits.empty()) {
+        hits = detector_->detect(undist);
+      }
+    } else {
+      if (use_roi) {
+        hits = detector_->detect(toGray(img(roi), msg->encoding));
+        if (!hits.empty()) {
+          shiftHits(roi.tl());
+        }
+      }
+      if (hits.empty()) {
+        hits = detector_->detect(toGray(img, msg->encoding));
+      }
+    }
   } catch (const std::exception & e) {
     RCLCPP_ERROR(this->get_logger(), "Detector failed: %s", e.what());
+    has_roi_ = false;
     publishMiss(msg->header);
     return;
   }
@@ -196,6 +254,8 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
 
       std::string reason;
       if (acceptPose(t, reason)) {
+        last_bbox_ = hitBbox(*chosen, img.size());
+        has_roi_ = (last_bbox_.width > 0 && last_bbox_.height > 0);
         double r = 0.0, p = 0.0, y = 0.0;
         rot.getRPY(r, p, y);  // Exact ZYX Euler RPY for control_node reconstruction.
         dib_msgs::msg::LandingTarget6D out;
@@ -206,6 +266,7 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
         out.tag_id = chosen->id;
         target_pub_->publish(out);
       } else {
+        has_roi_ = false;
         publishEmpty(msg->header);  // acceptPose() already updated bad_cnt_ and state_.
       }
 
@@ -222,10 +283,20 @@ void DetectNode::onImage(const sensor_msgs::msg::Image::SharedPtr msg)
         last_log_ = now;
       }
     } else {
+      has_roi_ = false;
       publishMiss(msg->header);
     }
   } else {
+    has_roi_ = false;
     publishMiss(msg->header);
+  }
+
+  const double proc_ms =
+    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (proc_time_pub_->get_subscription_count() > 0) {
+    std_msgs::msg::Float32 pt_msg;
+    pt_msg.data = static_cast<float>(proc_ms);
+    proc_time_pub_->publish(pt_msg);
   }
 
   if (!want_img) { return; }

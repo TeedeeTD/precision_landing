@@ -566,11 +566,26 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
     if (poly.size() == 4)
       submit({P(poly[0]), P(poly[1]), P(poly[2]), P(poly[3])}, "contour");
   }
+  auto outerOutOfFrame = [&]() {
+    int id = best[1].id >= 0 ? 1 : (best[2].id >= 0 ? 2 : -1);
+    if (id < 0)
+      return false;
+    const double r = scale[0] / scale[id];
+    const auto h = mapping(best[id].corners);
+    for (int i = 0; i < 4; i++) {
+      P c = unit[i] - P(.5f, .5f);
+      if (!inside(at(h, .5 + r * c.x, .5 + r * c.y), im.size()))
+        return true;
+    }
+    return false;
+  };
   auto scan = [&](const cv::Mat1b &edges, int count, double scale,
                   P offset = P()) {
-    // Retain the original search order. Evaluate new combinations in
-    // a separate pool so they cannot displace a normal detection.
-    int cap = (best[0].id < 0 || best[1].id < 0) ? std::max(count, 30) : count;
+    // Evaluate core Hough lines first; only extend to 30 lines if primary target
+    // is still missing (reserve[0]/reserve[1] are unused whenever best[0] exists).
+    const bool allowExtra =
+        best[0].id < 0 && (!outerOutOfFrame() || best[1].id < 0);
+    int cap = allowExtra ? std::max(count, 30) : count;
     auto l = peaks(edges, cap);
     for (auto &line : l)
       line[2] = (line[2] + (line[0] + line[1]) * (scale - 1) * .5) / scale -
@@ -579,37 +594,55 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
     struct Pair {
       int a, b;
     };
-    std::vector<Pair> pairs;
+    std::vector<Pair> corePairs, extPairs;
     std::vector<P> cross(n * n);
     std::vector<unsigned char> valid(n * n);
     for (int i = 0; i < n; i++)
       for (int j = i + 1; j < n; j++) {
-        if (std::abs(l[i][0] * l[j][0] + l[i][1] * l[j][1]) >= .69)
-          pairs.push_back({i, j});
+        if (std::abs(l[i][0] * l[j][0] + l[i][1] * l[j][1]) >= .69) {
+          if (j < count)
+            corePairs.push_back({i, j});
+          else
+            extPairs.push_back({i, j});
+        }
         P p;
         if (intersect(l[i], l[j], p) && inside(p, im.size())) {
           cross[i * n + j] = cross[j * n + i] = p;
           valid[i * n + j] = valid[j * n + i] = 1;
         }
       }
-    for (auto [i, j] : pairs)
-      for (auto [k, m] : pairs) {
-        if (k <= i || k == j || m == j)
-          continue;
-        if (!valid[i * n + k] || !valid[j * n + k] || !valid[j * n + m] ||
-            !valid[i * n + m])
-          continue;
-        bool extra = j >= count || m >= count;
-        if (extra && best[0].id >= 0 && best[1].id >= 0)
-          continue;
-        submit({cross[i * n + k], cross[j * n + k], cross[j * n + m],
-                cross[i * n + m]},
-               offset == P() ? "hough" : "roi-hough", extra);
-      }
+    const char *srcName = offset == P() ? "hough" : "roi-hough";
+    auto evalPair = [&](Pair p1, Pair p2, bool extra) {
+      int i = p1.a, j = p1.b, k = p2.a, m = p2.b;
+      if (k == i || k == j || m == i || m == j)
+        return;
+      if (!valid[i * n + k] || !valid[j * n + k] || !valid[j * n + m] ||
+          !valid[i * n + m])
+        return;
+      submit({cross[i * n + k], cross[j * n + k], cross[j * n + m],
+              cross[i * n + m]},
+             srcName, extra);
+    };
+    for (size_t a = 0; a < corePairs.size(); a++)
+      for (size_t b = a + 1; b < corePairs.size(); b++)
+        evalPair(corePairs[a], corePairs[b], false);
+    if (!extPairs.empty() && best[0].id < 0 &&
+        (!outerOutOfFrame() || best[1].id < 0)) {
+      for (auto p1 : corePairs)
+        for (auto p2 : extPairs)
+          evalPair(p1, p2, true);
+      for (size_t a = 0; a < extPairs.size(); a++)
+        for (size_t b = a + 1; b < extPairs.size(); b++)
+          evalPair(extPairs[a], extPairs[b], true);
+    }
   };
-  if (cv::countNonZero(e) < .30 * e.total())
+  const bool strongContour =
+      (best[0].id == 0 && best[0].cost <= .14 && best[0].support >= .85) ||
+      (outerOutOfFrame() && best[1].id == 1 && best[1].cost <= .14 &&
+       best[1].support >= .85);
+  if (!strongContour && cv::countNonZero(e) < .30 * e.total())
     scan(e, std::min(e.rows, e.cols) <= 160 ? 28 : 21, 1.);
-  if (best[0].id < 0 && std::max(e.cols, e.rows) < 500 &&
+  if (best[0].id < 0 && !outerOutOfFrame() && std::max(e.cols, e.rows) < 500 &&
       cv::countNonZero(e) < .29 * e.total()) {
     cv::Mat1b large, edges;
     cv::resize(im, large, {}, 2., 2., cv::INTER_LINEAR);
@@ -623,7 +656,8 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
   }
   // Re-vote in compact edge clusters: long rails can dominate a full-frame
   // accumulator.
-  if (best[0].id < 0 && std::max(im.rows, im.cols) >= 400) {
+  if (best[0].id < 0 && !outerOutOfFrame() &&
+      std::max(im.rows, im.cols) >= 400) {
     cv::Mat1b blobs;
     cv::dilate(e, blobs, cv::Mat(), {-1, -1}, 4);
     std::vector<std::vector<cv::Point>> groups;

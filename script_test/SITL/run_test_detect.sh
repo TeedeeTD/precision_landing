@@ -273,7 +273,7 @@ if [[ -n "$RECORD_VIDEO" ]]; then
   CMD_T3="${CMD_T3}; wait"
   T3_TITLE="DETECT T3 - Bridges Only (${WORLD_NAME})"
 else
-  CMD_T3="${CMD_T3} & ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r target_output_topic:=/landing/target_camera"
+  CMD_T3="${CMD_T3} & ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r target_output_topic:=/landing/target_camera -r proc_time_topic:=/landing/proc_time_ms"
   T3_TITLE="DETECT T3 - Bridges + detect_node (No Control)"
 fi
 open_terminal "$T3_TITLE" "$CMD_T3"
