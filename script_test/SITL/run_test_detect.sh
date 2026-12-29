@@ -29,6 +29,8 @@ DELAY_MAVROS="${DELAY_MAVROS:-6}"
 MAVROS_WAIT_TIMEOUT="${MAVROS_WAIT_TIMEOUT:-25}"
 DELAY_TRACKER="${DELAY_TRACKER:-5}"
 
+WORLD_NAME="${WORLD_NAME:-fractal_aruco_landing}"
+RECORD_VIDEO=""
 ATTACH_ONLY=0
 SKIP_CLEANUP=0
 SKIP_RQT=0
@@ -43,6 +45,8 @@ Usage: $(basename "$0") [OPTIONS] [-- <test_detect.py args>]
 Bai test don le: Detect marker theo tung do cao (11.0m -> 0.5m, buoc 0.5m, dung 3s, chup 1 anh).
 
 Options:
+  --world <name>          Ten world Gazebo (mac dinh: fractal_aruco_landing)
+  --record-video <path>   Ghi video /gimbal_camera vao file mp4 (chi thu du lieu, khong chay detect_node)
   --attach        Chay test_detect.py truc tiep tren SITL + MAVROS + tracker dang chay
   --no-cleanup    Bo qua buoc don tien trinh cu
   --no-rqt        Khong mo rqt_image_view
@@ -59,6 +63,12 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --world)
+      if [[ $# -lt 2 ]]; then log_error "Thieu ten world sau --world"; exit 1; fi
+      WORLD_NAME="$2"; shift 2 ;;
+    --record-video)
+      if [[ $# -lt 2 ]]; then log_error "Thieu duong dan video sau --record-video"; exit 1; fi
+      RECORD_VIDEO="$2"; shift 2 ;;
     --attach) ATTACH_ONLY=1; shift ;;
     --no-cleanup) SKIP_CLEANUP=1; shift ;;
     --no-rqt) SKIP_RQT=1; shift ;;
@@ -205,7 +215,11 @@ EXTRA_STR=""
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   printf -v EXTRA_STR '%q ' "${EXTRA_ARGS[@]}"
 fi
-RUN_PY_CMD="source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/setup.bash\" && python3 \"${SCRIPT_DIR}/test_detect.py\" --pad-x ${PAD_X} --pad-y ${PAD_Y} --pad-z ${PAD_Z} ${EXTRA_STR}"
+RECORD_STR=""
+if [[ -n "$RECORD_VIDEO" ]]; then
+  printf -v RECORD_STR -- '--record-video %q --record-only ' "$RECORD_VIDEO"
+fi
+RUN_PY_CMD="source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/setup.bash\" && python3 \"${SCRIPT_DIR}/test_detect.py\" --pad-x ${PAD_X} --pad-y ${PAD_Y} --pad-z ${PAD_Z} ${RECORD_STR}${EXTRA_STR}"
 
 if [[ "$ATTACH_ONLY" -eq 1 ]]; then
   echo -e "${BOLD}${GREEN}=== CHAY DETECT TEST (ATTACH MODE) ===${NC}"
@@ -240,7 +254,7 @@ if [[ "$SKIP_CLEANUP" -eq 0 ]]; then
 fi
 
 # T1: PX4 SITL
-open_terminal "DETECT T1 - PX4 SITL" "cd \"${PX4_DIR}\" && PX4_GZ_WORLD=fractal_aruco_landing PX4_GZ_NO_FOLLOW=1 make px4_sitl gz_x500_gimbal"
+open_terminal "DETECT T1 - PX4 SITL" "cd \"${PX4_DIR}\" && PX4_GZ_WORLD=${WORLD_NAME} PX4_GZ_NO_FOLLOW=1 make px4_sitl gz_x500_gimbal"
 countdown "$DELAY_PX4" "mo T2 (MAVROS)"
 
 # T2: MAVROS
@@ -248,15 +262,21 @@ open_terminal "DETECT T2 - MAVROS" "source /opt/ros/humble/setup.bash && ros2 la
 countdown "$DELAY_MAVROS" "kiem tra MAVROS"
 wait_for_topic_pattern "/mavros/state" "connected: true" "--qos-durability transient_local --qos-reliability reliable" "MAVROS connected"
 
-# T3: Camera bridges + detect_node ONLY (NO control_node)
+# T3: Camera bridges (+ detect_node unless recording video only)
 CFG_PARAMS="${PRECLAND_WS}/install/precision_landing/share/precision_landing/config/detect_params.yaml"
 CFG_MARKER="${PRECLAND_WS}/install/precision_landing/share/precision_landing/config/custom_fractal.yml"
 CMD_T3="source /opt/ros/humble/setup.bash && source \"${PRECLAND_WS}/install/setup.bash\"; \
 ros2 run ros_gz_bridge parameter_bridge /clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock & \
-ros2 run ros_gz_image image_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/image:=/gimbal_camera & \
-ros2 run ros_gz_bridge parameter_bridge /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo --ros-args -p use_sim_time:=true -r /world/fractal_aruco_landing/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info:=/gimbal_camera/camera_info & \
-ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r target_output_topic:=/landing/target_camera"
-open_terminal "DETECT T3 - Bridges + detect_node (No Control)" "$CMD_T3"
+ros2 run ros_gz_image image_bridge /world/${WORLD_NAME}/model/x500_gimbal_0/link/camera_link/sensor/camera/image --ros-args -p use_sim_time:=true -r /world/${WORLD_NAME}/model/x500_gimbal_0/link/camera_link/sensor/camera/image:=/gimbal_camera & \
+ros2 run ros_gz_bridge parameter_bridge /world/${WORLD_NAME}/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo --ros-args -p use_sim_time:=true -r /world/${WORLD_NAME}/model/x500_gimbal_0/link/camera_link/sensor/camera/camera_info:=/gimbal_camera/camera_info"
+if [[ -n "$RECORD_VIDEO" ]]; then
+  CMD_T3="${CMD_T3}; wait"
+  T3_TITLE="DETECT T3 - Bridges Only (${WORLD_NAME})"
+else
+  CMD_T3="${CMD_T3} & ros2 run precision_landing detect_node --ros-args --params-file \"${CFG_PARAMS}\" -p marker_configuration:=\"${CFG_MARKER}\" -p use_sim_time:=true -r image_input_topic:=/gimbal_camera -r camera_info_topic:=/gimbal_camera/camera_info -r image_output_topic:=/landing/annotated_image -r target_output_topic:=/landing/target_camera"
+  T3_TITLE="DETECT T3 - Bridges + detect_node (No Control)"
+fi
+open_terminal "$T3_TITLE" "$CMD_T3"
 countdown "$DELAY_TRACKER" "chay test_detect.py"
 
 if [[ "$SKIP_RQT" -eq 0 ]]; then
@@ -264,7 +284,11 @@ if [[ "$SKIP_RQT" -eq 0 ]]; then
 fi
 
 wait_for_topic_pattern "/mavros/home_position/home" "latitude:" "" "PX4 EKF/GPS home"
-wait_for_topic_pattern "/landing/target_camera" "tag_id:" "" "detect_node"
+if [[ -n "$RECORD_VIDEO" ]]; then
+  wait_for_topic_pattern "/gimbal_camera" "encoding:" "--qos-reliability best_effort" "gimbal_camera"
+else
+  wait_for_topic_pattern "/landing/target_camera" "tag_id:" "" "detect_node"
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo -e "${CYAN}[DRY-RUN] Run in foreground:${NC}"

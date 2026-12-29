@@ -66,13 +66,15 @@ def save_plot(rows, out_path):
 
 
 class DetectTestNode(Node):
-    def __init__(self):
+    def __init__(self, record_path="", pad_pos=(4.0, -3.5, 0.172)):
         super().__init__("sitl_detect_benchmark")
         self._lock = threading.Lock()
         self.connected, self.armed, self.mode = False, False, ""
         self.pos, self.home_xy = None, None
         self.sp, self.publish_sp = (0.0, 0.0, 2.0), False
         self.measuring, self.total, self.detected, self.snap = False, 0, 0, None
+        self.record_path, self.recording, self.video_writer, self.video_frames = record_path, False, None, 0
+        self.pad_pos, self.cur_target_alt, self.in_hold, self.frame_logs = pad_pos, None, False, []
         self.gimbal_configured = False
 
         state_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
@@ -105,8 +107,38 @@ class DetectTestNode(Node):
 
     def _on_image(self, msg):
         with self._lock:
-            if self.measuring and self.snap is None:
+            want_snap = self.measuring and self.snap is None
+            want_rec = self.recording and bool(self.record_path)
+            if want_snap:
                 self.snap = msg
+        if not want_rec:
+            return
+        frame = image_msg_to_bgr(msg)
+        with self._lock:
+            if not self.recording:
+                return
+            if self.video_writer is None:
+                h, w = frame.shape[:2]
+                vw = cv2.VideoWriter(self.record_path, cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
+                if not vw.isOpened():
+                    raise RuntimeError(f"Failed to open VideoWriter: {self.record_path}")
+                self.video_writer = vw
+            self.video_writer.write(frame)
+            idx = self.video_frames
+            self.video_frames += 1
+            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            t_alt = "" if self.cur_target_alt is None else self.cur_target_alt
+            hold = int(self.in_hold)
+            if self.pos is not None:
+                px, py, pz = self.pos
+                dx, dy = px - self.pad_pos[0], py - self.pad_pos[1]
+                self.frame_logs.append([
+                    idx, round(stamp, 6), t_alt, hold,
+                    round(px, 4), round(py, 4), round(pz, 4), round(pz - self.pad_pos[2], 4),
+                    round(dx, 4), round(dy, 4), round(math.hypot(dx, dy), 4),
+                ])
+            else:
+                self.frame_logs.append([idx, round(stamp, 6), t_alt, hold, "", "", "", "", "", "", ""])
 
     def _on_target(self, msg):
         with self._lock:
@@ -204,12 +236,17 @@ def main():
     p.add_argument("--step", type=float, default=0.5)
     p.add_argument("--hold-sec", type=float, default=3.0)
     p.add_argument("--out-dir", type=str, default=default_out)
+    p.add_argument("--record-video", type=str, default="")
+    p.add_argument("--record-only", action="store_true")
     args = p.parse_args()
 
     img_dir = os.path.join(args.out_dir, "images")
-    os.makedirs(img_dir, exist_ok=True)
+    if not args.record_only:
+        os.makedirs(img_dir, exist_ok=True)
+    if args.record_video:
+        os.makedirs(os.path.dirname(os.path.abspath(args.record_video)), exist_ok=True)
     rclpy.init()
-    node = DetectTestNode()
+    node = DetectTestNode(record_path=args.record_video, pad_pos=(args.pad_x, args.pad_y, args.pad_z))
     ex = SingleThreadedExecutor()
     ex.add_node(node)
     spin_thread = threading.Thread(target=ex.spin, daemon=True)
@@ -221,24 +258,37 @@ def main():
         tz = args.pad_z + args.start_alt + 1.0
         node.go_to(hx, hy, tz, tol=0.3, timeout=25.0)
         node.go_to(args.pad_x, args.pad_y, tz, tol=0.25, timeout=25.0)
+        if args.record_video:
+            node.send_gimbal()
+            time.sleep(0.5)
+            with node._lock:
+                node.recording = True
 
         print(f"\n{'Alt(m)':>7} | {'Actual(m)':>9} | {'XYErr(m)':>8} | {'Det/Tot':>10} | {'Rate(%)':>7} | Snapshot")
         print("-" * 68)
         for alt in generate_altitudes(args.start_alt, args.end_alt, args.step):
+            with node._lock:
+                node.cur_target_alt = alt
+                node.in_hold = False
             node.go_to(args.pad_x, args.pad_y, args.pad_z + alt)
             time.sleep(SETTLE_SEC)
             node.send_gimbal()
             with node._lock:
                 node.total = node.detected = 0
                 node.snap = None
-                node.measuring = True
+                node.in_hold = True
+                node.measuring = not args.record_only
             time.sleep(args.hold_sec)
             with node._lock:
+                node.in_hold = False
                 node.measuring = False
                 det, tot, snap, cur = node.detected, node.total, node.snap, node.pos
 
             actual = (cur[2] - args.pad_z) if cur else alt
             xy_err = math.hypot(cur[0] - args.pad_x, cur[1] - args.pad_y) if cur else float("nan")
+            if args.record_only:
+                print(f"{alt:7.1f} | {actual:9.2f} | {xy_err:8.3f} | {'-':>10s} | {'-':>7s} | recording ({node.video_frames}f)", flush=True)
+                continue
             rate = (100.0 * det / tot) if tot else 0.0
             snap_name = f"alt_{alt:04.1f}m.png"
             if snap is not None:
@@ -252,22 +302,42 @@ def main():
                 "rate_pct": round(rate, 2), "snapshot": snap_name,
             })
 
-        if rows:
+        with node._lock:
+            node.recording = False
+        csv_path = os.path.splitext(args.record_video)[0] + ".csv" if args.record_video else ""
+        if args.record_only:
+            print(f"\nRECORDED: {node.video_frames} frames -> {args.record_video} (+ {csv_path})")
+        elif rows:
             with open(os.path.join(args.out_dir, "detect_report.csv"), "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
                 w.writeheader()
                 w.writerows(rows)
             save_plot(rows, os.path.join(args.out_dir, "detect_rate_plot.png"))
-        td, ta = sum(r["detected"] for r in rows), sum(r["total"] for r in rows)
-        print(f"\nOVERALL: {td}/{ta} ({(100.0 * td / ta) if ta else 0.0:.1f}%) -> {args.out_dir}")
+            td, ta = sum(r["detected"] for r in rows), sum(r["total"] for r in rows)
+            print(f"\nOVERALL: {td}/{ta} ({(100.0 * td / ta) if ta else 0.0:.1f}%) -> {args.out_dir}")
         call_srv(node.set_mode_cli, SetMode.Request(custom_mode="AUTO.LAND"))
         return 0
     except KeyboardInterrupt:
         call_srv(node.set_mode_cli, SetMode.Request(custom_mode="AUTO.LAND"))
         return 130
     finally:
+        with node._lock:
+            node.recording = False
         ex.shutdown()
         spin_thread.join(timeout=2.0)
+        if node.video_writer is not None:
+            node.video_writer.release()
+            node.video_writer = None
+        if args.record_video and node.frame_logs:
+            csv_path = os.path.splitext(args.record_video)[0] + ".csv"
+            with open(csv_path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow([
+                    "frame_idx", "stamp_sec", "target_alt_m", "in_hold",
+                    "drone_x_m", "drone_y_m", "drone_z_m", "alt_above_pad_m",
+                    "dx_pad_m", "dy_pad_m", "xy_err_m",
+                ])
+                w.writerows(node.frame_logs)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

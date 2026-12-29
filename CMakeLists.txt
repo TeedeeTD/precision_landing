@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.5)
 project(precision_landing)
 
+# Default to Release so plain `colcon build` enables -O3 on Jetson/PC.
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
 # Default to C++17
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
@@ -19,7 +24,6 @@ find_package(std_msgs REQUIRED)
 find_package(dib_msgs REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(rclcpp_components REQUIRED)
-find_package(aruco REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -27,20 +31,8 @@ find_package(tf2_ros REQUIRED)
 
 include_directories(include)
 
-find_library(ARUCO_LIBRARY
-  NAMES aruco
-  HINTS "$ENV{HOME}/.local/lib" "/usr/local/lib"
-  REQUIRED
-)
-get_filename_component(ARUCO_LIBRARY_DIR "${ARUCO_LIBRARY}" DIRECTORY)
-
 # ── 1. Detect Node Component & Executable ────────────────────────────
-add_library(detect_node_lib SHARED src/detect_node.cpp)
-target_link_libraries(detect_node_lib "${ARUCO_LIBRARY}")
-set_target_properties(detect_node_lib PROPERTIES
-  BUILD_RPATH "${ARUCO_LIBRARY_DIR}"
-  INSTALL_RPATH "${ARUCO_LIBRARY_DIR}"
-)
+add_library(detect_node_lib SHARED src/detect_node.cpp src/dib_detector.cpp)
 ament_target_dependencies(detect_node_lib
   rclcpp
   geometry_msgs
@@ -48,7 +40,6 @@ ament_target_dependencies(detect_node_lib
   std_msgs
   dib_msgs
   rclcpp_components
-  aruco
   OpenCV
   tf2
   tf2_geometry_msgs
@@ -57,10 +48,6 @@ rclcpp_components_register_nodes(detect_node_lib "precision_landing::DetectNode"
 
 add_executable(detect_node src/detect_node_main.cpp)
 target_link_libraries(detect_node detect_node_lib)
-set_target_properties(detect_node PROPERTIES
-  BUILD_RPATH "${ARUCO_LIBRARY_DIR}"
-  INSTALL_RPATH "${ARUCO_LIBRARY_DIR}"
-)
 
 # ── 2. RTSP Camera Bridge Component & Executable ───────────────────────
 add_library(rtsp_publisher_node SHARED src/rtsp_publisher.cpp)
@@ -169,7 +156,6 @@ ament_export_dependencies(
   dib_msgs
   mavros_msgs
   rclcpp_components 
-  aruco
   tf2
   tf2_geometry_msgs
   tf2_ros

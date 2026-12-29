@@ -1,12 +1,14 @@
 #ifndef PRECISION_LANDING__DETECT_NODE_HPP_
 #define PRECISION_LANDING__DETECT_NODE_HPP_
 
-#include <aruco/fractaldetector.h>
+#include "precision_landing/dib_detector.hpp"
 #include <dib_msgs/msg/landing_target6_d.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <tf2/LinearMath/Vector3.h>
+#include <memory>
+#include <opencv2/core.hpp>
 #include <string>
 
 namespace precision_landing
@@ -24,7 +26,10 @@ private:
   void publishEmpty(const std_msgs::msg::Header & header);
   void publishMiss(const std_msgs::msg::Header & header);
 
-  aruco::FractalDetector detector_;
+  std::unique_ptr<dib::Detector> detector_;
+  cv::Matx33d K_{749.338, 0.0, 640.0, 0.0, 749.338, 360.0, 0.0, 0.0, 1.0};
+  bool has_distortion_{false};
+  cv::Mat map1_, map2_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub_;
