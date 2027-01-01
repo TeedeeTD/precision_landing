@@ -1,3 +1,4 @@
+#include "hough_rows.hpp"
 #include "precision_landing/dib_detector.hpp"
 #include <algorithm>
 #include <cmath>
@@ -56,8 +57,7 @@ bool intersect(Line a, Line b, P &p) {
 std::vector<Line> peaks(const cv::Mat &e, int cap) {
   std::vector<cv::Vec2f> raw;
   int m = std::min(e.cols, e.rows);
-  cv::HoughLines(e, raw, 1, CV_PI / 360,
-                 std::max(7, std::min(23, cvRound(.07 * m))));
+  detail::houghRows(e, std::max(7, std::min(23, cvRound(.07 * m))), raw);
   std::vector<Line> out;
   Line c(e.cols * .5, e.rows * .5, 1);
   for (size_t k = 0; k < std::min<size_t>(raw.size(), 900); k++) {
@@ -80,8 +80,54 @@ std::vector<Line> peaks(const cv::Mat &e, int cap) {
   }
   return out;
 }
+// Strong NMS Sobel edge in a 5x5 window substitutes for dilated Canny on clear
+// candidates; ambiguous candidates fall back to the dense Canny band.
+struct SupportMap {
+  const cv::Mat1b &im, &dense;
+  cv::Rect bounds;
+  bool sparse;
+  inline int gradient(int y, int x, int &gx, int &gy) const {
+    auto a = im.ptr<uchar>(y - 1) + x, b = im.ptr<uchar>(y) + x,
+         c = im.ptr<uchar>(y + 1) + x;
+    gx = (a[1] - a[-1]) + 2 * (b[1] - b[-1]) + (c[1] - c[-1]);
+    gy = (c[-1] - a[-1]) + 2 * (c[0] - a[0]) + (c[1] - a[1]);
+    return std::abs(gx) + std::abs(gy);
+  }
+  inline bool strong(int y, int x) const {
+    int gx, gy, u, v;
+    int m = gradient(y, x, gx, gy);
+    if (m <= 150)
+      return false;
+    const int ay = std::abs(gy) << 15, ax = std::abs(gx), limit = ax * 13573;
+    int dx = 1, dy = 0;
+    if (ay > limit + (ax << 16)) {
+      dx = 0;
+      dy = 1;
+    } else if (ay >= limit) {
+      dy = 1;
+      dx = (gx ^ gy) < 0 ? -1 : 1;
+    }
+    return m > gradient(y - dy, x - dx, u, v) &&
+           m >= gradient(y + dy, x + dx, u, v) + int(dx && dy);
+  }
+  uchar operator()(int y, int x) const {
+    if (!bounds.contains({x, y}))
+      return 0;
+    if (!sparse)
+      return dense(y, x);
+    const auto b = bounds.tl(), e = bounds.br();
+    for (int d = 0; d <= 2; ++d)
+      for (int j = std::max(y - d, b.y + 2); j <= std::min(y + d, e.y - 3); ++j)
+        for (int i = std::max(x - d, b.x + 2); i <= std::min(x + d, e.x - 3);
+             ++i)
+          if ((std::abs(x - i) == d || std::abs(y - j) == d) && strong(j, i))
+            return 255;
+    return 0;
+  }
+};
 // Reject lines crossing the image without enough measured edge segments.
-double coverage(const Quad &q, const cv::Mat1b &band) {
+template <class Band>
+double coverage(const Quad &q, const Band &band, int minimum = 0) {
   int cnt = 0;
   for (int j = 0; j < 4; j++) {
     int n = 0;
@@ -92,6 +138,8 @@ double coverage(const Quad &q, const cv::Mat1b &band) {
     if (n < 6)
       return 0;
     cnt += n;
+    if (minimum && cnt + (3 - j) * 24 < minimum)
+      return 0;
   }
   return cnt / 96.;
 }
@@ -312,8 +360,9 @@ float sample(const cv::Mat1b &im, P p) {
 
 // A parent only nominates a region. Require the child's own border,
 // contrast, binary code and rotation to agree with the dictionary.
+template <class Band>
 Hit guidedMiddle(const cv::Mat1b &im, const Hit &anchor, double ratio,
-                 const std::array<cv::Mat1b, 3> &dict, const cv::Mat1b &band) {
+                 const std::array<cv::Mat1b, 3> &dict, const Band &band) {
   H a = mapping(anchor.corners);
   Quad q;
   for (int i = 0; i < 4; i++) {
@@ -468,6 +517,494 @@ void refine(const cv::Mat1b &im, Hit &v, const std::array<cv::Mat1b, 3> &dict) {
   test.inliers = int(pts.size());
   v = test;
 }
+// Half-scale intensity mask proposes candidate outlines; all edge fitting,
+// decoding, and coverage checks still run on full-resolution pixels.
+std::vector<Hit> pyramidSearch(const cv::Mat1b &im,
+                               const std::array<cv::Mat1b, 3> &bits,
+                               int phase = 0) {
+  struct Workspace {
+    cv::Mat1b reduced, ink, mask, opened, joined, band, binary, edges;
+    std::array<cv::Mat1b, 8> pool;
+    void bind(cv::Mat1b &view, size_t slot, cv::Size size) {
+      auto &backing = pool.at(slot);
+      if (backing.total() < size_t(size.area()))
+        backing.create((size.height + 31) & ~31, (size.width + 31) & ~31);
+      view = cv::Mat1b(size.height, size.width, backing.data);
+    }
+  };
+  static thread_local Workspace work;
+  auto input = im(
+      cv::Rect(phase, phase, (im.cols - phase) & ~1, (im.rows - phase) & ~1));
+  const cv::Size half(input.cols / 2, input.rows / 2);
+  work.bind(work.reduced, 0, half);
+  work.bind(work.ink, 1, half);
+  auto &coarse = work.reduced;
+  auto &ink = work.ink;
+  cv::resize(input, coarse, {}, .5, .5, cv::INTER_AREA);
+  double lo = 0, hi = 0;
+  cv::minMaxLoc(coarse, &lo, &hi);
+  if (hi - lo < 55)
+    return {};
+  cv::threshold(coarse, ink, lo + .30 * (hi - lo), 255, cv::THRESH_BINARY_INV);
+  auto box = cv::boundingRect(ink);
+  if (box.width < 11 || box.height < 11)
+    return {};
+  std::vector<Quad> proposals;
+  proposals.reserve(12);
+  work.bind(work.opened, 3, ink.size());
+  auto propose = [&](const std::vector<cv::Point> &points) {
+    if (points.size() < 4 || proposals.size() >= 6)
+      return;
+    std::vector<cv::Point> hull, poly;
+    cv::convexHull(points, hull);
+    if (cv::contourArea(hull) < 100)
+      return;
+    cv::approxPolyDP(hull, poly, .022 * cv::arcLength(hull, true), true);
+    if (poly.size() != 4)
+      return;
+    Quad q;
+    for (int i = 0; i < 4; ++i) {
+      auto p = poly[i];
+      if (!p.x || !p.y || p.x >= ink.cols - 1 || p.y >= ink.rows - 1)
+        return;
+      q[i] = P((p.x + .5f) * 2.f - .5f + phase,
+               (p.y + .5f) * 2.f - .5f + phase);
+    }
+    if (orient(q, im.size()) && sizeOf(q) >= 22)
+      proposals.push_back(q);
+  };
+  if (box.x > 0 && box.y > 0 && box.br().x < ink.cols &&
+      box.br().y < ink.rows) {
+    cv::Mat1b clean = ink;
+    const int width = std::min(box.width, box.height);
+    if (width >= 64) {
+      int radius = std::clamp(cvRound(.012 * width), 1, 6);
+      auto area = (box + cv::Size(4 * radius, 4 * radius) -
+                   cv::Point(2 * radius, 2 * radius)) &
+                  cv::Rect(0, 0, ink.cols, ink.rows);
+      clean = work.opened;
+      cv::morphologyEx(ink(area), clean(area), cv::MORPH_OPEN, cv::Mat(),
+                       {-1, -1}, radius);
+    }
+    std::vector<cv::Point> pts;
+    pts.reserve(2 * size_t(box.height));
+    for (int y = box.y; y < box.br().y; ++y) {
+      auto row = clean[y];
+      int a = box.x, b = box.br().x - 1;
+      while (a <= b && !row[a])
+        ++a;
+      if (a > b)
+        continue;
+      while (b > a && !row[b])
+        --b;
+      pts.emplace_back(a, y);
+      pts.emplace_back(b, y);
+    }
+    propose(pts);
+  }
+  auto collectRemaining = [&]() -> bool {
+    if (proposals.empty() || box.height > .60 * ink.rows) {
+      auto &joined = work.joined;
+      work.bind(joined, 4, ink.size());
+      cv::morphologyEx(ink, joined, cv::MORPH_CLOSE, cv::Mat(), {-1, -1}, 3);
+      std::vector<std::vector<cv::Point>> contours;
+      cv::findContours(joined, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+      if (contours.size() > 2048)
+        return false;
+      std::vector<std::pair<double, int>> order;
+      for (int i = 0; i < int(contours.size()); ++i) {
+        double area = cv::contourArea(contours[i]);
+        if (area >= 100)
+          order.emplace_back(-area, i);
+      }
+      std::sort(order.begin(), order.end());
+      for (auto item : order)
+        propose(contours[item.second]);
+    }
+    if (box.height > .48 * ink.rows) {
+      auto &clean = work.opened;
+      const int radius =
+          std::clamp(cvRound(.012 * std::min(box.width, box.height)), 1, 5);
+      cv::morphologyEx(ink, clean, cv::MORPH_OPEN, cv::Mat(), {-1, -1}, radius);
+      cv::morphologyEx(clean, clean, cv::MORPH_CLOSE, cv::Mat(), {-1, -1}, 1);
+      std::vector<std::vector<cv::Point>> pieces;
+      cv::findContours(clean, pieces, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+      if (pieces.size() < 1024) {
+        std::vector<std::pair<double, int>> ranked;
+        for (int i = 0; i < int(pieces.size()); i++) {
+          double area = cv::contourArea(pieces[i]);
+          if (area >= 225)
+            ranked.emplace_back(-area, i);
+        }
+        std::sort(ranked.begin(), ranked.end());
+        for (auto item : ranked)
+          propose(pieces[item.second]);
+      }
+    }
+    if (box.height > .55 * ink.rows && im.total() >= 300000 &&
+        proposals.size() < 6) {
+      std::vector<std::vector<cv::Point>> inner;
+      cv::findContours(ink, inner, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+      if (inner.size() < 256)
+        for (auto &cnt : inner) {
+          auto bounds = cv::boundingRect(cnt);
+          if (std::min(bounds.width, bounds.height) < 10 ||
+              std::max(bounds.width, bounds.height) > .22 * ink.rows)
+            continue;
+          propose(cnt);
+        }
+    }
+    return true;
+  };
+  bool deferred = !proposals.empty() && box.height > .48 * ink.rows;
+  if (!deferred && !collectRemaining())
+    return {};
+  size_t directCount = proposals.size();
+  const bool clippedScene = box.height > .55 * ink.rows;
+  auto projectParents = [&](bool refit) {
+    const size_t limit = proposals.size() + (refit ? 3 : 4);
+    for (size_t i = 0; i < directCount && proposals.size() < limit; ++i) {
+      auto child = proposals[i];
+      if (sizeOf(child) > (refit ? .115 : .19) * std::min(im.rows, im.cols))
+        continue;
+      if (refit) {
+        if (!snapEdges(im, child, true))
+          continue;
+        snapEdges(im, child, false);
+      }
+      P center{};
+      for (auto p : child)
+        center += .25f * p;
+      Quad parent;
+      for (int j = 0; j < 4; ++j)
+        parent[j] = center + 4.f * (child[j] - center);
+      if (orient(parent, im.size()))
+        proposals.push_back(parent);
+    }
+  };
+  if (!deferred && clippedScene)
+    projectParents(false);
+  auto projectInner = [&]() {
+    const auto count = proposals.size();
+    for (size_t i = 0; i < directCount && proposals.size() < count + 3; i++) {
+      auto child = proposals[i];
+      if (sizeOf(child) < 18 ||
+          sizeOf(child) > .19 * std::min(im.rows, im.cols))
+        continue;
+      if (!snapEdges(im, child, true))
+        continue;
+      snapEdges(im, child, false);
+      auto small = decode(im, child, 6, bits);
+      if (small.id != 2)
+        continue;
+      auto h = mapping(child);
+      Quad parent;
+      for (int j = 0; j < 4; j++)
+        parent[j] = at(h, 4 * unit[j].x - 1.5, 4 * unit[j].y - 1.5);
+      if (orient(parent, im.size()))
+        proposals.push_back(parent);
+    }
+  };
+  auto clippedSeeds = [&]() {
+    cv::Mat1b &mask = work.opened;
+    cv::morphologyEx(ink, mask, cv::MORPH_OPEN, cv::Mat(), {-1, -1},
+                     std::clamp(cvRound(.012 * ink.rows), 2, 9));
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_SIMPLE);
+    const size_t limit = proposals.size() + 4;
+    for (auto &seq : contours) {
+      if (seq.size() < 4 || proposals.size() >= limit)
+        continue;
+      auto bb = cv::boundingRect(seq);
+      if (bb.height < .42 * ink.rows || bb.width < .38 * ink.rows)
+        continue;
+      auto box2 = cv::minAreaRect(seq);
+      if (std::min(box2.size.width, box2.size.height) <
+          .75 * std::max(box2.size.width, box2.size.height))
+        continue;
+      Quad outer;
+      box2.points(outer.data());
+      for (auto &p : outer)
+        p = p * 2.f + P(.5f + phase, .5f + phase);
+      Quad middle;
+      const P mid = box2.center * 2.f + P(.5f + phase, .5f + phase);
+      for (int j = 0; j < 4; j++)
+        middle[j] = mid + (outer[j] - mid) * .25f;
+      for (auto &p : outer) {
+        p.x = std::clamp(p.x, 0.f, float(im.cols - 1));
+        p.y = std::clamp(p.y, 0.f, float(im.rows - 1));
+      }
+      if (orient(outer, im.size()))
+        proposals.push_back(outer);
+      if (orient(middle, im.size()))
+        proposals.push_back(middle);
+    }
+  };
+  size_t clippedFirst = std::numeric_limits<size_t>::max();
+  bool allowClipped = clippedScene && im.total() >= 300000;
+  bool allowProjective = allowClipped;
+  bool allowRefit = clippedScene;
+  for (size_t index = 0;; ++index) {
+    if (index == proposals.size()) {
+      if (deferred) {
+        deferred = false;
+        if (!collectRemaining())
+          return {};
+        directCount = proposals.size();
+        if (clippedScene)
+          projectParents(false);
+      }
+      if (index == proposals.size() && allowProjective) {
+        allowProjective = false;
+        projectInner();
+      }
+      if (index == proposals.size() && allowRefit) {
+        allowRefit = false;
+        projectParents(true);
+      }
+      if (index == proposals.size() && allowClipped) {
+        allowClipped = false;
+        clippedFirst = proposals.size();
+        clippedSeeds();
+      }
+      if (index == proposals.size())
+        break;
+    }
+    auto q = proposals[index];
+    auto bb = cv::boundingRect(std::vector<P>(q.begin(), q.end()));
+    const int halo = std::clamp(cvRound(.08 * sizeOf(q)), 9, 36);
+    auto patch = (bb + cv::Size(halo * 2, halo * 2) - cv::Point(halo, halo)) &
+                 cv::Rect(0, 0, im.cols, im.rows);
+    cv::Mat1b pixels = im(patch);
+    cv::Point origin = patch.tl();
+    for (auto &p : q)
+      p -= P(origin);
+    if (sizeOf(q) < 160) {
+      auto &mask = work.mask;
+      work.bind(mask, 2, pixels.size());
+      double dark = 0, light = 0;
+      cv::minMaxLoc(pixels, &dark, &light);
+      cv::threshold(pixels, mask, dark + .30 * (light - dark), 255,
+                    cv::THRESH_BINARY_INV);
+      if (sizeOf(q) >= 75)
+        cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::Mat(), {-1, -1}, 1);
+      std::vector<cv::Point> ends;
+      ends.reserve(2 * size_t(mask.rows));
+      for (int y = 0; y < mask.rows; y++) {
+        const auto row = mask[y];
+        int l = 0, h = mask.cols - 1;
+        while (l <= h && !row[l])
+          ++l;
+        if (l > h)
+          continue;
+        while (h > l && !row[h])
+          --h;
+        ends.emplace_back(l, y);
+        ends.emplace_back(h, y);
+      }
+      if (ends.size() > 8) {
+        std::vector<cv::Point> hull, poly;
+        cv::convexHull(ends, hull);
+        cv::approxPolyDP(hull, poly, .022 * cv::arcLength(hull, true), true);
+        if (poly.size() == 4) {
+          Quad exact = {P(poly[0]), P(poly[1]), P(poly[2]), P(poly[3])};
+          if (orient(exact, pixels.size()) &&
+              std::abs(sizeOf(exact) - sizeOf(q)) <
+                  std::max(4., .08 * sizeOf(q)))
+            q = exact;
+        }
+      }
+    }
+    if (index >= directCount) {
+      if (!snapEdges(pixels, q, true))
+        continue;
+      snapEdges(pixels, q, false);
+    } else if (!snapEdges(pixels, q, false) && !snapEdges(pixels, q, true))
+      continue;
+    Hit v = decode(pixels, q, 8, bits);
+    if (v.id < 0 || v.cost > .20 || v.gap < .14)
+      continue;
+    if (v.id == 1) {
+      H m = mapping(v.corners);
+      Quad parent;
+      bool parentVisible = true;
+      for (int i = 0; i < 4; ++i) {
+        parent[i] = at(m, 4 * unit[i].x - 1.5, 4 * unit[i].y - 1.5) + P(origin);
+        parentVisible &= parent[i].x >= -8.f && parent[i].y >= -8.f &&
+                         parent[i].x <= im.cols - 1 + 8.f &&
+                         parent[i].y <= im.rows - 1 + 8.f;
+      }
+      if (parentVisible) {
+        bool p0Clipped = false;
+        if (orient(parent, im.size()) &&
+            (snapEdges(im, parent, true, &p0Clipped) ||
+             snapEdges(im, parent, false, &p0Clipped)) &&
+            !p0Clipped) {
+          snapEdges(im, parent, false, &p0Clipped);
+          if (!p0Clipped) {
+            auto h0 = decode(im, parent, 8, bits);
+            if (h0.id == 0 && h0.cost <= .20 && h0.gap >= .14)
+              continue;
+          }
+        }
+      }
+    }
+    const int pad = 16;
+    auto r = (cv::boundingRect(std::vector<P>(q.begin(), q.end())) +
+              cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) &
+             cv::Rect(0, 0, pixels.cols, pixels.rows);
+    SupportMap band{pixels, work.band, r, true};
+    v.support = coverage(v.corners, band);
+    if (v.support < .86) {
+      band.sparse = false;
+      work.bind(work.edges, 7, r.size());
+      work.bind(work.band, 5, pixels.size());
+      cv::Canny(pixels(r), work.edges, 50, 150);
+      if (r.area() != pixels.rows * pixels.cols)
+        work.band.setTo(0);
+      cv::dilate(work.edges, work.band(r), cv::Mat(), {-1, -1}, 2);
+      v.support = coverage(v.corners, band);
+    }
+    if (v.support < .72)
+      continue;
+    auto &binary = work.binary;
+    work.bind(binary, 6, pixels.size());
+    cv::threshold(pixels, binary, 0, 255,
+                  cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    struct NativeBuffers {
+      std::vector<std::vector<cv::Point>> contours;
+      std::vector<cv::Point> hull, poly;
+    };
+    static thread_local NativeBuffers buf;
+    cv::findContours(binary(r), buf.contours, cv::RETR_LIST,
+                     cv::CHAIN_APPROX_SIMPLE, r.tl());
+    Hit native;
+    for (const auto &contour : buf.contours) {
+      if (contour.size() < 4)
+        continue;
+      auto b = cv::boundingRect(contour);
+      if (b.width < r.width * .35 || b.height < r.height * .35 ||
+          cv::contourArea(contour) < 155)
+        continue;
+      cv::convexHull(contour, buf.hull);
+      cv::approxPolyDP(buf.hull, buf.poly, .018 * cv::arcLength(buf.hull, true),
+                       true);
+      if (buf.poly.size() != 4)
+        continue;
+      Quad original = {P(buf.poly[0]), P(buf.poly[1]), P(buf.poly[2]),
+                       P(buf.poly[3])};
+      if (!orient(original, pixels.size()))
+        continue;
+      double sup = coverage(original, band, 82);
+      if (sup < .85)
+        continue;
+      auto candidate = decode(pixels, original, 8, bits);
+      if (candidate.id != v.id || candidate.cost > .14 || candidate.gap < .14)
+        continue;
+      bool consistent = true;
+      for (int j = 0; j < 4; j++)
+        if (cv::norm(candidate.corners[j] - v.corners[j]) >
+            std::max(2.5, .035 * sizeOf(q))) {
+          consistent = false;
+          break;
+        }
+      if (!consistent)
+        continue;
+      candidate.support = sup;
+      if (native.id < 0 ||
+          candidate.cost - .065 * sup < native.cost - .065 * native.support)
+        native = candidate;
+    }
+    if (native.id == v.id)
+      v = native;
+    v.source = "pyramid";
+    if (sizeOf(v.corners) >= 90)
+      refine(pixels, v, bits);
+    Quad aligned = v.corners;
+    bool clipped = false;
+    if (snapEdges(pixels, aligned, false, &clipped)) {
+      auto improved = decode(pixels, aligned, 8, bits);
+      if (improved.id == v.id && improved.cost < v.cost + .01 &&
+          cv::norm(improved.corners[0] - aligned[0]) < .01) {
+        improved.inliers = v.inliers;
+        improved.source = v.source;
+        v = improved;
+      }
+    }
+    if (clipped)
+      continue;
+    if (v.id == 0 && sizeOf(v.corners) < 65) {
+      Quad recentered = v.corners;
+      if (snapEdges(pixels, recentered, true)) {
+        snapEdges(pixels, recentered, false);
+        auto verified = decode(pixels, recentered, 8, bits);
+        if (verified.id == v.id && verified.cost <= .20 &&
+            verified.gap >= .14 &&
+            cv::norm(verified.corners[0] - recentered[0]) < .01 &&
+            coverage(recentered, band) >= .72) {
+          verified.source = v.source;
+          v = verified;
+        }
+      }
+    }
+    if (index >= clippedFirst && v.id == 0) {
+      bool touches = false;
+      for (auto point : v.corners) {
+        const P p = point + P(origin);
+        touches |= p.x < .5f || p.y < .5f || p.x > im.cols - 1.5f ||
+                   p.y > im.rows - 1.5f;
+      }
+      if (touches) {
+        Hit child = guidedMiddle(pixels, v, .25, bits, band);
+        if (child.id != 1)
+          continue;
+        auto middle = child.corners;
+        if (!snapEdges(pixels, middle, false) &&
+            !snapEdges(pixels, middle, true))
+          continue;
+        auto checked = decode(pixels, middle, 8, bits);
+        if (checked.id != 1 || cv::norm(checked.corners[0] - middle[0]) > .01)
+          continue;
+        checked.source = "middle-refit";
+        v = checked;
+      }
+    }
+    v.support = coverage(v.corners, band);
+    if (v.support < .72 || v.cost > .20 || v.gap < .14)
+      continue;
+    std::vector<Hit> out{v};
+    if (v.id == 0) {
+      auto mid = guidedMiddle(pixels, v, .25, bits, band);
+      if (mid.id == 1)
+        out.push_back(mid);
+    }
+    H m = mapping(v.corners);
+    double ratio = v.id == 0 ? .0625 : .25;
+    Quad inner;
+    for (int i = 0; i < 4; i++)
+      inner[i] =
+          at(m, .5 + ratio * (unit[i].x - .5), .5 + ratio * (unit[i].y - .5));
+    double innerVotes = 0.;
+    if (orient(inner, pixels.size()) &&
+        (innerVotes = coverage(inner, band, 74)) >= .77) {
+      auto child = decode(pixels, inner, 6, bits);
+      if (child.id == 2 && cv::norm(child.corners[0] - inner[0]) < .01) {
+        child.support = innerVotes;
+        child.source = "inner-verified";
+        out.push_back(child);
+      }
+    }
+    for (auto &hit : out) {
+      for (auto &c : hit.corners)
+        c += P(origin);
+      hit.center += P(origin);
+      hit.source = "local-" + hit.source;
+    }
+    return out;
+  }
+  return {};
+}
 } // anonymous namespace
 Detector::Detector(const std::string &file) {
   cv::FileStorage fs(file, cv::FileStorage::READ);
@@ -519,6 +1056,23 @@ std::vector<Hit> Detector::detect(const cv::Mat &image) const {
     throw std::invalid_argument("Bad input channels");
   if (std::min(im.cols, im.rows) < 20)
     return {};
+  if (im.total() < 300000) {
+    double low = 0, high = 0;
+    cv::minMaxLoc(im, &low, &high);
+    if (high - low < 55)
+      return {};
+  }
+  if (std::min(im.cols, im.rows) >= 160) {
+    auto out = pyramidSearch(im, bits, 0);
+    if (out.empty() && im.total() >= 300000) {
+      double lo = 0, hi = 0;
+      cv::minMaxLoc(im, &lo, &hi);
+      if (hi - lo >= 55)
+        out = pyramidSearch(im, bits, 1);
+    }
+    if (!out.empty())
+      return out;
+  }
   cv::Mat1b e, band, binary;
   cv::Canny(im, e, 50, 150);
   cv::dilate(e, band, cv::Mat(), {-1, -1},
